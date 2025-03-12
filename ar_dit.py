@@ -3,11 +3,223 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import math
-from timm.models.vision_transformer import PatchEmbed
+from timm.models.vision_transformer import PatchEmbed, Attention
+from functools import partial
 
 
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
+#################################################################################
+#                Mixed Transformer Modules for AR-DiT                           #
+#################################################################################
+
+class MixedLinear(nn.Module):
+    """
+    Linear layer with multiple expert basis weights that can be mixed using coefficients.
+    """
+    def __init__(self, in_features, out_features, bias=True, n_basis=4):
+        super().__init__()
+        self.n_basis = n_basis
+        self.in_features = in_features
+        self.out_features = out_features
+        
+        # Initialize basis weights and biases
+        self.weight = nn.Parameter(
+            torch.randn(n_basis, out_features, in_features),
+            requires_grad=True
+        )
+        
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(n_basis, out_features), requires_grad=True)
+        else:
+            self.register_parameter('bias', None)
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        # Initialize each basis weight using xavier initialization
+        for i in range(self.n_basis):
+            nn.init.xavier_uniform_(self.weight[i])
+            if self.bias is not None:
+                bound = 1 / math.sqrt(self.in_features)
+                nn.init.uniform_(self.bias[i], -bound, bound)
+    
+    def forward(self, x, coeffs):
+        """
+        Forward pass with coefficient mixing.
+        
+        Args:
+            x: Input tensor [B, ..., in_features]
+            coeffs: Mixing coefficients. Can be:
+                   - Global coefficients [n_basis] 
+                   - Batch-specific coefficients [B, n_basis]
+                   - Spatial coefficients [B, n_basis, H, W]
+        """
+        # Handle different coefficient shapes
+        if coeffs.dim() == 1:  # Global coefficients
+            # Combine basis weights and biases using coefficients
+            weight_combined = (coeffs[:, None, None] * self.weight).sum(0)
+            
+            if self.bias is not None:
+                bias_combined = (coeffs[:, None] * self.bias).sum(0)
+                return F.linear(x, weight_combined, bias_combined)
+            else:
+                return F.linear(x, weight_combined, None)
+        
+        elif coeffs.dim() == 2:  # Batch-specific coefficients [B, n_basis]
+            # For batch-specific coefficients, we need to handle each batch separately
+            batch_size = x.size(0)
+            results = []
+            
+            for b in range(batch_size):
+                # Get coefficients for this batch
+                batch_coeffs = coeffs[b]  # [n_basis]
+                
+                # Combine weights and biases for this batch
+                weight_combined = (batch_coeffs[:, None, None] * self.weight).sum(0)
+                
+                if self.bias is not None:
+                    bias_combined = (batch_coeffs[:, None] * self.bias).sum(0)
+                    results.append(F.linear(x[b:b+1], weight_combined, bias_combined))
+                else:
+                    results.append(F.linear(x[b:b+1], weight_combined, None))
+            
+            return torch.cat(results, dim=0)
+            
+        elif coeffs.dim() == 4:  # Spatial coefficients [B, n_basis, H, W]
+            # For spatial coefficients with transformer architecture, we need to
+            # reshape inputs and apply different weights at different positions
+            
+            # Extract dimensions
+            B = x.size(0)
+            L = x.size(1)  # sequence length
+            
+            # Reshape input to prepare for position-specific processing
+            orig_shape = x.shape
+            x_flat = x.reshape(-1, self.in_features)  # [B*L, in_features]
+            
+            # Initialize output tensor
+            output = torch.zeros(B, L, self.out_features, device=x.device, dtype=x.dtype)
+            
+            # Get spatial dimensions
+            H = W = int(np.sqrt(L))
+            
+            # Check if sequence length is square
+            if H * W != L:
+                # If not a perfect square, fall back to global coefficients
+                # by averaging spatial coefficients across positions
+                avg_coeffs = coeffs.mean(dim=[2, 3])  # [B, n_basis]
+                return self.forward(x, avg_coeffs)
+            
+            # Reshape spatial coefficients to match sequence positions
+            coeffs_seq = coeffs.view(B, self.n_basis, H * W).permute(0, 2, 1)  # [B, L, n_basis]
+            
+            # Process each batch element
+            for b in range(B):
+                # Process each position in the sequence
+                for pos in range(L):
+                    # Get coefficients for this position
+                    pos_coeffs = coeffs_seq[b, pos]  # [n_basis]
+                    
+                    # Combine weights and biases for this position
+                    weight_combined = (pos_coeffs[:, None, None] * self.weight).sum(0)
+                    
+                    if self.bias is not None:
+                        bias_combined = (pos_coeffs[:, None] * self.bias).sum(0)
+                        output[b, pos] = F.linear(x[b, pos:pos+1], weight_combined, bias_combined)
+                    else:
+                        output[b, pos] = F.linear(x[b, pos:pos+1], weight_combined, None)
+            
+            return output
+        
+        else:
+            raise ValueError(f"Unsupported coefficient shape: {coeffs.shape}")
+
+
+class MixedAttention(nn.Module):
+    """
+    Multi-head attention with multiple expert basis weights.
+    """
+    def __init__(
+            self,
+            dim,
+            num_heads=8,
+            qkv_bias=False,
+            attn_drop=0.,
+            proj_drop=0.,
+            n_basis=4
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.dim = dim
+        self.n_basis = n_basis
+        
+        # QKV projection with basis weights
+        self.qkv = MixedLinear(dim, dim * 3, bias=qkv_bias, n_basis=n_basis)
+        
+        self.attn_drop = nn.Dropout(attn_drop)
+        
+        # Output projection with basis weights
+        self.proj = MixedLinear(dim, dim, n_basis=n_basis)
+        self.proj_drop = nn.Dropout(proj_drop)
+
+    def forward(self, x, coeffs):
+        B, N, C = x.shape
+        
+        # Generate QKV matrices using the mixed linear layer
+        qkv = self.qkv(x, coeffs)
+        qkv = qkv.reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        
+        # Attention calculation
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+        attn = attn.softmax(dim=-1)
+        attn = self.attn_drop(attn)
+        
+        # Apply attention and reshape
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        
+        # Final projection
+        x = self.proj(x, coeffs)
+        x = self.proj_drop(x)
+        
+        return x
+
+
+class MixedMlp(nn.Module):
+    """
+    MLP with multiple expert basis weights.
+    """
+    def __init__(
+            self,
+            in_features,
+            hidden_features=None,
+            out_features=None,
+            act_layer=nn.GELU,
+            drop=0.,
+            n_basis=4
+    ):
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        
+        self.n_basis = n_basis
+        self.fc1 = MixedLinear(in_features, hidden_features, n_basis=n_basis)
+        self.act = act_layer()
+        self.fc2 = MixedLinear(hidden_features, out_features, n_basis=n_basis)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x, coeffs):
+        x = self.fc1(x, coeffs)
+        x = self.act(x)
+        x = self.drop(x)
+        x = self.fc2(x, coeffs)
+        x = self.drop(x)
+        return x
 
 
 #################################################################################
@@ -85,164 +297,287 @@ class LabelEmbedder(nn.Module):
 
 
 #################################################################################
-#                          CNN-Based Expert Block                               #
+#                               AR-DiT Blocks                                   #
 #################################################################################
 
-class CNNExpertBlock(nn.Module):
+class MixedDiTBlock(nn.Module):
     """
-    A CNN-based expert block with adaptive modulation based on conditioning.
+    A DiT block with adaptive layer norm zero (adaLN-Zero) conditioning
+    and multiple expert basis weights.
     """
-    def __init__(self, in_channels, hidden_channels, out_channels, expert_index, num_experts):
+    def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, n_basis=4, **block_kwargs):
         super().__init__()
+        self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.attn = MixedAttention(hidden_size, num_heads=num_heads, qkv_bias=True, n_basis=n_basis)
+        self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        mlp_hidden_dim = int(hidden_size * mlp_ratio)
+        approx_gelu = lambda: nn.GELU(approximate="tanh")
+        self.mlp = MixedMlp(in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=approx_gelu, n_basis=n_basis)
         
-        # Diversify expert architecture based on its index
-        kernel_size = 3 + 2 * (expert_index % 2)  # Alternating 3 and 5
-        dilation = 1 + expert_index % 3  # Varying dilation rates
-        
-        self.norm1 = nn.BatchNorm2d(in_channels, affine=False)
-        self.conv1 = nn.Conv2d(
-            in_channels, 
-            hidden_channels, 
-            kernel_size=kernel_size,
-            padding=kernel_size//2 * dilation,
-            dilation=dilation
-        )
-        
-        self.norm2 = nn.BatchNorm2d(hidden_channels, affine=False)
-        self.conv2 = nn.Conv2d(hidden_channels, out_channels, kernel_size=3, padding=1)
-        
-        self.shortcut = nn.Identity() if in_channels == out_channels else nn.Conv2d(in_channels, out_channels, kernel_size=1)
-        
-        # AdaLN-style modulation parameters
+        # AdaLN modulation layers (from DiT)
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
-            nn.Linear(hidden_channels, 6 * in_channels, bias=True)
+            nn.Linear(hidden_size, 6 * hidden_size, bias=True)
         )
         
-        # Apply expert-specific initialization
-        scale_factor = 0.8 + 0.4 * (expert_index / (num_experts - 1)) if num_experts > 1 else 1.0
-        self._init_weights(scale_factor)
-
-    def _init_weights(self, scale_factor):
-        """Apply expert-specific initialization to encourage diversity"""
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, a=0.1)
-                with torch.no_grad():
-                    m.weight.data = m.weight.data * scale_factor
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-        
-        # Zero-out modulation layers
-        nn.init.constant_(self.adaLN_modulation[-1].weight, 0)
-        nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
-
-    def forward(self, x, c):
-        """
-        Forward pass with conditioning.
-        x: input features [B, C, H, W]
-        c: conditioning embedding [B, D]
-        """
+        # Initialize to zero (following DiT)
+        nn.init.zeros_(self.adaLN_modulation[-1].weight)
+        nn.init.zeros_(self.adaLN_modulation[-1].bias)
+    
+    def forward(self, x, c, coeffs):
         # Get modulation parameters from conditioning
-        shift_conv1, scale_conv1, gate_conv1, shift_conv2, scale_conv2, gate_conv2 = self.adaLN_modulation(c).chunk(6, dim=1)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
         
-        # First conv block with modulation
-        h = self.norm1(x)
-        h = modulate_conv(h, shift_conv1, scale_conv1)
-        h = self.conv1(h)
-        h = F.relu(h)
+        # Apply attention with modulation and gating
+        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), coeffs)
         
-        # Second conv block with modulation
-        h = self.norm2(h)
-        h = modulate_conv(h, shift_conv2, scale_conv2)
-        h = self.conv2(h)
-        
-        # Apply gating and residual connection
-        x = x + gate_conv2.unsqueeze(-1).unsqueeze(-1) * h
+        # Apply MLP with modulation and gating
+        x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp), coeffs)
         
         return x
 
 
-def modulate_conv(x, shift, scale):
-    """Modulate convolutional features with shift and scale parameters."""
-    B, C = shift.shape
-    shift = shift.view(B, C, 1, 1)
-    scale = scale.view(B, C, 1, 1)
-    return x * (1 + scale) + shift
-
-
-#################################################################################
-#                        Content-Aware Coefficient Generator                    #
-#################################################################################
-
-class ContentCoefficientGenerator(nn.Module):
+class ContentAwareBlock(nn.Module):
     """
-    Generates mixing coefficients based on image content and timestep.
+    Processes image content to generate content-aware coefficients.
     """
-    def __init__(self, in_channels, hidden_size, num_basis_models, use_spatial=True):
+    def __init__(self, in_channels, hidden_size, n_basis=4):
         super().__init__()
-        
-        self.use_spatial = use_spatial
-        
-        # Shared feature extraction backbone
-        self.feature_extractor = nn.Sequential(
-            nn.Conv2d(in_channels, hidden_size // 2, kernel_size=3, padding=1),
-            nn.BatchNorm2d(hidden_size // 2),
+        self.content_processor = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_size // 4, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden_size // 4),
             nn.ReLU(inplace=True),
-            nn.Conv2d(hidden_size // 2, hidden_size, kernel_size=3, padding=1),
-            nn.BatchNorm2d(hidden_size),
-            nn.ReLU(inplace=True)
-        )
-        
-        # Global coefficient generator
-        self.global_head = nn.Sequential(
+            nn.Conv2d(hidden_size // 4, hidden_size // 4, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden_size // 4),
+            nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
-            nn.Linear(hidden_size, hidden_size // 2),
+            nn.Linear(hidden_size // 4, hidden_size // 8),
             nn.ReLU(inplace=True),
-            nn.Linear(hidden_size // 2, num_basis_models)
+            nn.Linear(hidden_size // 8, n_basis)
+        )
+    
+    def forward(self, x):
+        return self.content_processor(x)
+
+
+class SpatialCoefficientGenerator(nn.Module):
+    """
+    Generates spatially-varying coefficients based on both content and timestep.
+    """
+    def __init__(self, in_channels, hidden_size, timestep_channels, n_basis=4):
+        super().__init__()
+        # Feature extractor from input images
+        self.feature_extractor = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_size // 4, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden_size // 4),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_size // 4, hidden_size // 2, kernel_size=3, padding=1, stride=2),  # Downsample
+            nn.BatchNorm2d(hidden_size // 2),
+            nn.ReLU(inplace=True),
         )
         
-        # Spatial coefficient generator (if enabled)
-        if use_spatial:
-            self.spatial_head = nn.Sequential(
-                nn.Conv2d(hidden_size + hidden_size // 2, hidden_size // 2, kernel_size=3, padding=1),
-                nn.BatchNorm2d(hidden_size // 2),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(hidden_size // 2, num_basis_models, kernel_size=1)
-            )
+        # Process timestep embeddings
+        self.timestep_processor = nn.Sequential(
+            nn.Linear(timestep_channels, hidden_size // 2),
+            nn.SiLU(),
+            nn.Linear(hidden_size // 2, hidden_size // 2)
+        )
+        
+        # Combined processor for spatial coefficients
+        self.spatial_processor = nn.Sequential(
+            nn.Conv2d(hidden_size, hidden_size // 2, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden_size // 2),
+            nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(hidden_size // 2, hidden_size // 4, kernel_size=4, stride=2, padding=1),  # Upsample
+            nn.BatchNorm2d(hidden_size // 4),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_size // 4, n_basis, kernel_size=3, padding=1)
+        )
     
     def forward(self, x, t_emb):
         """
-        Generate content-based mixing coefficients.
-        x: input image [B, C, H, W]
-        t_emb: timestep embedding [B, D]
+        Generate spatially-varying coefficients.
+        
+        Args:
+            x: Input images [B, C, H, W]
+            t_emb: Timestep embeddings [B, D]
+            
+        Returns:
+            Spatial coefficients [B, n_basis, H, W]
         """
         # Extract image features
-        features = self.feature_extractor(x)
+        features = self.feature_extractor(x)  # [B, hidden_size//2, H/2, W/2]
         
-        # Get global coefficients
-        global_coeffs = self.global_head(features)
-        global_coeffs = F.softmax(global_coeffs, dim=1)
+        # Process timestep embeddings
+        t_processed = self.timestep_processor(t_emb)  # [B, hidden_size//2]
         
-        if self.use_spatial:
-            # Prepare timestep embeddings for spatial processing
-            B, C = t_emb.shape
-            H, W = features.shape[2:]
-            t_spatial = t_emb.view(B, C, 1, 1).expand(B, -1, H, W)
+        # Expand timestep embeddings to spatial dimensions
+        B, C = t_processed.shape
+        H, W = features.shape[2:]
+        t_spatial = t_processed.view(B, C, 1, 1).expand(B, C, H, W)
+        
+        # Combine features and timestep information
+        combined = torch.cat([features, t_spatial], dim=1)  # [B, hidden_size, H/2, W/2]
+        
+        # Generate spatial coefficients
+        spatial_logits = self.spatial_processor(combined)  # [B, n_basis, H, W]
+        
+        # Apply softmax along the basis dimension
+        spatial_coeffs = F.softmax(spatial_logits, dim=1)
+        
+        return spatial_coeffs
+
+
+class ExpertUtilizationRegularizer(nn.Module):
+    """
+    Compute regularization losses to encourage balanced expert utilization.
+    """
+    def __init__(self, n_basis=4, min_usage=0.1, diversity_weight=1.0, balance_weight=1.0):
+        super().__init__()
+        self.n_basis = n_basis
+        self.min_usage = min_usage
+        self.diversity_weight = diversity_weight
+        self.balance_weight = balance_weight
+    
+    def forward(self, coeffs):
+        """
+        Calculate regularization loss based on coefficient distribution.
+        
+        Args:
+            coeffs: Coefficients. Can be:
+                   - Global coefficients [B, n_basis]
+                   - Spatial coefficients [B, n_basis, H, W]
+                   
+        Returns:
+            Dictionary of regularization losses and metrics
+        """
+        if coeffs.dim() == 2:  # Global coefficients [B, n_basis]
+            # Calculate mean usage across batch
+            mean_usage = coeffs.mean(0)  # [n_basis]
             
-            # Generate spatial coefficients
-            combined = torch.cat([features, t_spatial], dim=1)
-            spatial_logits = self.spatial_head(combined)
-            spatial_coeffs = F.softmax(spatial_logits, dim=1)
+            # Calculate coefficient of variation (CV) for balance
+            cv = mean_usage.std() / (mean_usage.mean() + 1e-8)
+            balance_loss = cv * self.balance_weight
             
-            return global_coeffs, spatial_coeffs
+            # Calculate minimum usage penalty
+            below_threshold = torch.relu(self.min_usage - mean_usage)
+            min_usage_loss = below_threshold.sum()
+            
+            # Calculate diversity loss - encourage different expert usage patterns
+            # across batch elements
+            batch_diversity = 0
+            if coeffs.size(0) > 1:
+                # Calculate pairwise similarities between different batch elements
+                norm_coeffs = F.normalize(coeffs, p=2, dim=1)
+                sim_matrix = torch.mm(norm_coeffs, norm_coeffs.transpose(0, 1))
+                
+                # Mask out self-similarities
+                mask = torch.eye(coeffs.size(0), device=coeffs.device)
+                sim_matrix = sim_matrix * (1 - mask)
+                
+                # Average similarity (lower is better)
+                batch_diversity = sim_matrix.sum() / (coeffs.size(0) * (coeffs.size(0) - 1))
+            
+            diversity_loss = batch_diversity * self.diversity_weight
+            
+            # Total regularization loss
+            total_loss = balance_loss + min_usage_loss + diversity_loss
+            
+            return {
+                'reg_loss': total_loss,
+                'balance_loss': balance_loss,
+                'min_usage_loss': min_usage_loss,
+                'diversity_loss': diversity_loss,
+                'expert_usage': mean_usage.detach(),
+                'cv': cv.detach()
+            }
+            
+        elif coeffs.dim() == 4:  # Spatial coefficients [B, n_basis, H, W]
+            # Calculate mean usage across batch and spatial dimensions
+            mean_usage = coeffs.mean(dim=[0, 2, 3])  # [n_basis]
+            
+            # Calculate coefficient of variation (CV) for balance
+            cv = mean_usage.std() / (mean_usage.mean() + 1e-8)
+            balance_loss = cv * self.balance_weight
+            
+            # Calculate minimum usage penalty
+            below_threshold = torch.relu(self.min_usage - mean_usage)
+            min_usage_loss = below_threshold.sum()
+            
+            # Calculate spatial diversity - encourage different regions to use
+            # different experts
+            spatial_diversity = 0
+            
+            # Collapse batch dimension and compute correlations
+            flattened = coeffs.view(coeffs.size(0), coeffs.size(1), -1)  # [B, n_basis, H*W]
+            
+            # For each batch element
+            for b in range(coeffs.size(0)):
+                # Compute correlation between spatial positions
+                norm_flat = F.normalize(flattened[b].transpose(0, 1), p=2, dim=1)  # [H*W, n_basis]
+                correlations = torch.mm(norm_flat, norm_flat.transpose(0, 1))  # [H*W, H*W]
+                
+                # Mask out self-correlations
+                mask = torch.eye(correlations.size(0), device=correlations.device)
+                masked_corr = correlations * (1 - mask)
+                
+                # Average correlation (lower is better)
+                if correlations.size(0) > 1:
+                    spatial_diversity += masked_corr.sum() / (correlations.size(0) * (correlations.size(0) - 1))
+            
+            spatial_diversity = spatial_diversity / coeffs.size(0)  # Average over batch
+            diversity_loss = spatial_diversity * self.diversity_weight
+            
+            # Total regularization loss
+            total_loss = balance_loss + min_usage_loss + diversity_loss
+            
+            return {
+                'reg_loss': total_loss,
+                'balance_loss': balance_loss,
+                'min_usage_loss': min_usage_loss,
+                'diversity_loss': diversity_loss,
+                'expert_usage': mean_usage.detach(),
+                'cv': cv.detach(),
+                'spatial_diversity': spatial_diversity.detach()
+            }
         else:
-            return global_coeffs, None
+            raise ValueError(f"Unsupported coefficient shape: {coeffs.shape}")
+
+
+class FinalLayer(nn.Module):
+    """
+    The final layer of AR-DiT.
+    """
+    def __init__(self, hidden_size, patch_size, out_channels, n_basis=4):
+        super().__init__()
+        self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.linear = MixedLinear(hidden_size, patch_size * patch_size * out_channels, bias=True, n_basis=n_basis)
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+        )
+        
+        # Initialize to zero (following DiT)
+        nn.init.zeros_(self.adaLN_modulation[-1].weight)
+        nn.init.zeros_(self.adaLN_modulation[-1].bias)
+        
+        # Initialize the final linear projections to zero
+        with torch.no_grad():
+            for i in range(n_basis):
+                nn.init.zeros_(self.linear.weight[i])
+                if self.linear.bias is not None:
+                    nn.init.zeros_(self.linear.bias[i])
+
+    def forward(self, x, c, coeffs):
+        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
+        x = modulate(self.norm_final(x), shift, scale)
+        x = self.linear(x, coeffs)
+        return x
 
 
 #################################################################################
-#                                 Core CNNRemixDiT Model                        #
+#                                 Core AR-DiT Model                             #
 #################################################################################
 
 class AR_DiT(nn.Module):
@@ -256,12 +591,18 @@ class AR_DiT(nn.Module):
         in_channels=4,
         hidden_size=1152,
         depth=28,
+        num_heads=16,
+        mlp_ratio=4.0,
         class_dropout_prob=0.1,
         num_classes=1000,
         learn_sigma=True,
         n_basis=4,
         n_experts=8,
-        use_spatial_coeffs=True
+        use_spatial_coeffs=True,
+        use_expert_regularization=True,
+        min_expert_usage=0.1,
+        reg_balance_weight=1.0,
+        reg_diversity_weight=0.5
     ):
         super().__init__()
         self.learn_sigma = learn_sigma
@@ -271,8 +612,10 @@ class AR_DiT(nn.Module):
         self.n_basis = n_basis
         self.n_experts = n_experts
         self.use_spatial_coeffs = use_spatial_coeffs
-
-        # Initial patch embedding
+        self.use_expert_regularization = use_expert_regularization
+        self.num_heads = num_heads
+        
+        # Patch embedding
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
         
         # Timestep and label embedders
@@ -283,53 +626,62 @@ class AR_DiT(nn.Module):
         num_patches = self.x_embedder.num_patches
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, hidden_size), requires_grad=False)
         
-        # Content-aware coefficient generator
-        self.coeff_generator = ContentCoefficientGenerator(
-            in_channels=in_channels,
-            hidden_size=hidden_size,
-            num_basis_models=n_basis,
-            use_spatial=use_spatial_coeffs
-        )
+        # Content-aware processor (for global coefficients)
+        self.content_processor = ContentAwareBlock(in_channels, hidden_size, n_basis)
         
-        # Expert blocks - one for each basis model
+        # Spatial coefficient generator (if enabled)
+        if use_spatial_coeffs:
+            self.spatial_coeff_generator = SpatialCoefficientGenerator(
+                in_channels, hidden_size, hidden_size, n_basis
+            )
+        
+        # DiT transformer blocks with expert mixing
         self.blocks = nn.ModuleList([
-            nn.ModuleList([
-                CNNExpertBlock(
-                    in_channels=hidden_size,
-                    hidden_channels=hidden_size * 4,  # Similar to mlp_ratio in DiT
-                    out_channels=hidden_size,
-                    expert_index=i,
-                    num_experts=n_basis
-                ) for _ in range(depth)
-            ]) for i in range(n_basis)
+            MixedDiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio, n_basis=n_basis)
+            for _ in range(depth)
         ])
         
         # Final layer
-        self.final_layer = nn.ModuleList([
-            FinalLayer(hidden_size, patch_size, self.out_channels)
-            for _ in range(n_basis)
-        ])
+        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels, n_basis)
         
-        # Timestep-specific mixing embeddings (from original RemixDiT)
+        # Timestep-specific expert embedding (similar to RemixDiT)
         self.n_timesteps = 1000
         self.n_timesteps_per_expert = self.n_timesteps // n_experts
         self.timestep_coefficients = nn.Embedding(n_experts, n_basis)
+        
+        # Expert utilization regularizer
+        if use_expert_regularization:
+            self.regularizer = ExpertUtilizationRegularizer(
+                n_basis=n_basis,
+                min_usage=min_expert_usage,
+                diversity_weight=reg_diversity_weight,
+                balance_weight=reg_balance_weight
+            )
         
         # Initialize weights
         self.initialize_weights()
         
         # Initialize timestep coefficients with prior
-        prior = torch.eye(n_basis, n_basis)
+        prior = torch.eye(n_basis)
         prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // n_basis, 0)
         emb_init = torch.randn_like(self.timestep_coefficients.weight)
         prior_strength = 3.0
         emb_init = emb_init + prior * emb_init.std() * prior_strength
         self.timestep_coefficients.weight.data.copy_(emb_init)
-        
+    
+    def get_prior_loss(self):
+        """
+        Compute the prior loss for the coefficients.
+        """
+        prior = torch.eye(self.n_basis, device=self.timestep_coefficients.weight.device)
+        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // self.n_basis, 0)
+        prior = prior.max(1)[1]
+        return F.cross_entropy(self.timestep_coefficients.weight, prior, reduction='none')
+    
     def initialize_weights(self):
         # Initialize transformer layers
         def _basic_init(module):
-            if isinstance(module, (nn.Linear, nn.Conv2d)):
+            if isinstance(module, nn.Linear):
                 torch.nn.init.xavier_uniform_(module.weight)
                 if module.bias is not None:
                     nn.init.constant_(module.bias, 0)
@@ -350,16 +702,7 @@ class AR_DiT(nn.Module):
         # Initialize timestep embedding MLP
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
-
-    def get_prior_loss(self):
-        """
-        Compute the prior loss for the coefficients.
-        """
-        prior = torch.eye(self.n_basis, device=self.timestep_coefficients.weight.device)
-        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // self.n_basis, 0)
-        prior = prior.max(1)[1]
-        return F.cross_entropy(self.timestep_coefficients.weight, prior, reduction='none')
-
+    
     def unpatchify(self, x):
         """
         x: (N, T, patch_size**2 * C)
@@ -374,103 +717,85 @@ class AR_DiT(nn.Module):
         x = torch.einsum('nhwpqc->nchpwq', x)
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
-
+    
     def forward(self, x, t, y):
         """
-        Forward pass of CNN-based RemixDiT.
+        Forward pass of AR-DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
         t: (N,) tensor of diffusion timesteps
         y: (N,) tensor of class labels
+        
+        Returns:
+            Dictionary containing output tensor and coefficient information
         """
+        B = x.shape[0]
+        
         # Get timestep-based coefficients
         model_id = t // self.n_timesteps_per_expert
-        timestep_coeffs = F.softmax(self.timestep_coefficients(model_id), dim=1)
+        timestep_coeffs = F.softmax(self.timestep_coefficients(model_id), dim=1)  # [B, n_basis]
         
         # Get content-based coefficients
-        t_emb_for_content = self.t_embedder(t)
-        global_coeffs, spatial_coeffs = self.coeff_generator(x, t_emb_for_content)
+        content_coeffs = F.softmax(self.content_processor(x), dim=1)  # [B, n_basis]
+        
+        # Get timestep embeddings for spatial coefficients
+        t_emb = self.t_embedder(t)  # [B, D]
+        
+        # Generate spatial coefficients if enabled
+        spatial_coeffs = None
+        if self.use_spatial_coeffs:
+            spatial_coeffs = self.spatial_coeff_generator(x, t_emb)  # [B, n_basis, H, W]
+        
+        # Blend coefficients (timestep and content)
+        mixed_coeffs = timestep_coeffs * content_coeffs
+        global_coeffs = mixed_coeffs / (mixed_coeffs.sum(dim=1, keepdim=True) + 1e-6)  # [B, n_basis]
+        
+        # Set coeffs to spatial or global based on config
+        coeffs = spatial_coeffs if self.use_spatial_coeffs else global_coeffs
         
         # Patch embedding
         x = self.x_embedder(x) + self.pos_embed  # (N, T, D), where T = H * W / patch_size ** 2
         
-        # Get conditioning embeddings
-        t_emb = self.t_embedder(t)                   # (N, D)
-        y_emb = self.y_embedder(y, self.training)    # (N, D)
-        c = t_emb + y_emb                            # (N, D)
+        # Get conditioning embeddings (time + class)
+        y_emb = self.y_embedder(y, self.training)  # (N, D)
+        c = t_emb + y_emb  # (N, D)
         
-        # Process through expert blocks
-        B, N, D = x.shape
-        H = W = int(N ** 0.5)
+        # Process through transformer blocks
+        for block in self.blocks:
+            x = block(x, c, coeffs)
         
-        if self.use_spatial_coeffs and spatial_coeffs is not None:
-            # Reshape x for spatial processing
-            x_spatial = x.transpose(1, 2).view(B, D, H, W)
-            
-            # For each block depth
-            for i in range(len(self.blocks[0])):
-                outputs = []
-                
-                # Process through each expert
-                for expert_idx, expert_blocks in enumerate(self.blocks):
-                    expert_output = expert_blocks[i](x_spatial, c)
-                    outputs.append(expert_output)
-                
-                # Stack outputs: [B, n_basis, D, H, W]
-                stacked_outputs = torch.stack(outputs, dim=1)
-                
-                # Apply spatial coefficients
-                x_spatial = (stacked_outputs * spatial_coeffs.unsqueeze(2)).sum(dim=1)
-            
-            # Reshape back for final layer
-            x = x_spatial.view(B, D, H*W).transpose(1, 2)
-            
-        else:
-            # Process with global coefficients
-            for i in range(len(self.blocks[0])):
-                outputs = []
-                
-                # Process through each expert
-                for expert_idx, expert_blocks in enumerate(self.blocks):
-                    # Reshape for CNN processing
-                    x_reshaped = x.transpose(1, 2).view(B, D, H, W)
-                    
-                    # Process through expert
-                    expert_output = expert_blocks[i](x_reshaped, c)
-                    
-                    # Reshape back
-                    expert_output = expert_output.view(B, D, H*W).transpose(1, 2)
-                    outputs.append(expert_output)
-                
-                # Combine expert outputs with global coefficients
-                x = torch.zeros_like(x)
-                for j, output in enumerate(outputs):
-                    coeff = global_coeffs[:, j].view(B, 1, 1)
-                    x = x + output * coeff
+        # Use global coefficients for final layer (as it operates on the entire sequence)
+        final_coeffs = global_coeffs.mean(dim=0)  # [n_basis]
         
-        # Process through final layer
-        final_outputs = []
-        for i, final in enumerate(self.final_layer):
-            final_outputs.append(final(x, c))
+        # Final layer and unpatchify
+        x = self.final_layer(x, c, final_coeffs)
+        output = self.unpatchify(x)
         
-        # Combine final outputs based on coefficients
-        final_x = torch.zeros_like(final_outputs[0])
-        for i, output in enumerate(final_outputs):
-            coeff = global_coeffs[:, i].view(B, 1, 1)
-            final_x = final_x + output * coeff
+        # Calculate regularization losses if enabled
+        reg_info = None
+        if self.use_expert_regularization and self.training:
+            reg_info = self.regularizer(spatial_coeffs if self.use_spatial_coeffs else global_coeffs)
         
-        # Unpatchify to get final image
-        final_x = self.unpatchify(final_x)
+        # Create output dictionary
+        result = {
+            'output': output,
+            'timestep_coeffs': timestep_coeffs,
+            'content_coeffs': content_coeffs,
+            'global_coeffs': global_coeffs,
+            'spatial_coeffs': spatial_coeffs,
+            'reg_info': reg_info,
+        }
         
-        return final_x
-
+        return result
+    
     def forward_with_cfg(self, x, t, y, cfg_scale):
         """
-        Forward pass of CNN-based RemixDiT with classifier-free guidance.
+        Forward pass of AR-DiT with classifier-free guidance.
         """
         # https://github.com/openai/glide-text2im/blob/main/notebooks/text2im.ipynb
         half = x[: len(x) // 2]
         combined = torch.cat([half, half], dim=0)
-        model_out = self.forward(combined, t, y)
+        result = self.forward(combined, t, y)
+        model_out = result['output']
         
         # For exact reproducibility reasons, we apply classifier-free guidance on only
         # three channels by default. The standard approach to cfg applies it to all channels.
@@ -478,37 +803,93 @@ class AR_DiT(nn.Module):
         cond_eps, uncond_eps = torch.split(eps, len(eps) // 2, dim=0)
         half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
         eps = torch.cat([half_eps, half_eps], dim=0)
-        return torch.cat([eps, rest], dim=1)
-
-
-#################################################################################
-#                                 FinalLayer                                    #
-#################################################################################
-
-class FinalLayer(nn.Module):
-    """
-    The final layer of DiT.
-    """
-    def __init__(self, hidden_size, patch_size, out_channels):
-        super().__init__()
-        self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(hidden_size, 2 * hidden_size, bias=True)
-        )
+        guided_output = torch.cat([eps, rest], dim=1)
         
-        # Initialize to zero
-        nn.init.constant_(self.adaLN_modulation[-1].weight, 0)
-        nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
-        nn.init.constant_(self.linear.weight, 0)
-        nn.init.constant_(self.linear.bias, 0)
-
-    def forward(self, x, c):
-        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
-        x = modulate(self.norm_final(x), shift, scale)
-        x = self.linear(x)
-        return x
+        # Update result with guided output
+        result['output'] = guided_output
+        return result
+    
+    def load_dit_state_dict(self, state_dict):
+        """
+        Load weights from the original DiT model, adapting them to the AR-DiT architecture.
+        """
+        new_state_dict = {}
+        
+        # Track which keys we've handled
+        handled_keys = set()
+        
+        # First pass: handle non-expert layers directly
+        for k, v in state_dict.items():
+            # Skip MLP and attention layers that will need special handling
+            if any(part in k for part in ['mlp.fc1', 'mlp.fc2', 'attn.qkv', 'attn.proj', 'final_layer.linear']):
+                continue
+                
+            # Copy shared parameters directly
+            if k in self.state_dict():
+                new_state_dict[k] = v
+                handled_keys.add(k)
+        
+        # Second pass: handle expert layers
+        for k, v in state_dict.items():
+            if k in handled_keys:
+                continue
+                
+            # Handle mixed linear layers by expanding weights to all bases
+            if any(part in k for part in ['mlp.fc1', 'mlp.fc2', 'attn.qkv', 'attn.proj']):
+                # Determine the target module name in our model
+                if 'mlp.fc1' in k:
+                    target_prefix = k.split('mlp.fc1')[0] + 'mlp.fc1'
+                elif 'mlp.fc2' in k:
+                    target_prefix = k.split('mlp.fc2')[0] + 'mlp.fc2'
+                elif 'attn.qkv' in k:
+                    target_prefix = k.split('attn.qkv')[0] + 'attn.qkv'
+                elif 'attn.proj' in k:
+                    target_prefix = k.split('attn.proj')[0] + 'attn.proj'
+                
+                # Handle weights
+                if '.weight' in k:
+                    target_key = target_prefix + '.weight'
+                    if target_key in self.state_dict():
+                        # Repeat weights for each basis
+                        expanded = v.unsqueeze(0).repeat(self.n_basis, 1, 1)
+                        new_state_dict[target_key] = expanded
+                        handled_keys.add(k)
+                
+                # Handle biases
+                elif '.bias' in k:
+                    target_key = target_prefix + '.bias'
+                    if target_key in self.state_dict():
+                        # Repeat biases for each basis
+                        expanded = v.unsqueeze(0).repeat(self.n_basis, 1)
+                        new_state_dict[target_key] = expanded
+                        handled_keys.add(k)
+            
+            # Handle final layer
+            elif 'final_layer.linear' in k:
+                if '.weight' in k:
+                    for i in range(self.n_basis):
+                        new_state_dict[f'final_layer.linear.weight.{i}'] = v
+                elif '.bias' in k:
+                    for i in range(self.n_basis):
+                        new_state_dict[f'final_layer.linear.bias.{i}'] = v
+                handled_keys.add(k)
+        
+        # Initialize with prior for timestep coefficients
+        prior = torch.eye(self.n_basis, device=self.timestep_coefficients.weight.device)
+        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // self.n_basis, 0)
+        emb_init = torch.randn_like(self.timestep_coefficients.weight)
+        prior_strength = 3.0
+        emb_init = emb_init + prior * emb_init.std() * prior_strength
+        new_state_dict['timestep_coefficients.weight'] = emb_init
+        
+        # Load the state dict
+        missing_keys, unexpected_keys = self.load_state_dict(new_state_dict, strict=False)
+        
+        print(f"Loaded DiT weights into AR-DiT model.")
+        print(f"Missing keys: {len(missing_keys)}")
+        print(f"Unexpected keys: {len(unexpected_keys)}")
+        
+        return missing_keys, unexpected_keys
 
 
 #################################################################################
@@ -571,19 +952,19 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
 #################################################################################
 
 def AR_DiT_XL_2(**kwargs):
-    return AR_DiT(depth=28, hidden_size=1152, patch_size=2, **kwargs)
+    return AR_DiT(depth=28, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)
 
 def AR_DiT_XL_4(**kwargs):
-    return AR_DiT(depth=28, hidden_size=1152, patch_size=4, **kwargs)
+    return AR_DiT(depth=28, hidden_size=1152, patch_size=4, num_heads=16, **kwargs)
 
 def AR_DiT_L_2(**kwargs):
-    return AR_DiT(depth=24, hidden_size=1024, patch_size=2, **kwargs)
+    return AR_DiT(depth=24, hidden_size=1024, patch_size=2, num_heads=16, **kwargs)
 
 def AR_DiT_B_2(**kwargs):
-    return AR_DiT(depth=12, hidden_size=768, patch_size=2, **kwargs)
+    return AR_DiT(depth=12, hidden_size=768, patch_size=2, num_heads=12, **kwargs)
 
 def AR_DiT_S_2(**kwargs):
-    return AR_DiT(depth=12, hidden_size=384, patch_size=2, **kwargs)
+    return AR_DiT(depth=12, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
 
 
 # Dictionary of available AR-DiT models
