@@ -1,0 +1,52 @@
+{
+  "status": "passed",
+  "purpose": "CPU contract validation only; not pretrained SR quality",
+  "backbone": "aoe-smoke/random-tiny-dit4sr-v1",
+  "cuda_measured": false,
+  "expert_bank_frozen": true,
+  "losses": {
+    "noise": 2.2529172897338867,
+    "blur": 2.2529172897338867,
+    "jpeg": 2.2529172897338867,
+    "router": 2.381510019302368
+  },
+  "output_latent_shape": [
+    1,
+    16,
+    8,
+    8
+  ],
+  "routing": [
+    {
+      "t": 1000.0,
+      "alpha": [
+        [
+          0.37564703822135925,
+          0.3401377201080322,
+          0.28421521186828613
+        ]
+      ]
+    },
+    {
+      "t": 751.12109375,
+      "alpha": [
+        [
+          0.36439546942710876,
+          0.3400977849960327,
+          0.2955067455768585
+        ]
+      ]
+    },
+    {
+      "t": 8.928571701049805,
+      "alpha": [
+        [
+          0.38590705394744873,
+          0.32565838098526,
+          0.28843459486961365
+        ]
+      ]
+    }
+  ],
+  "seconds": 0.7628321668598801
+}

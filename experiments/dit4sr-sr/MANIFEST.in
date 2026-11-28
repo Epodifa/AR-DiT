@@ -1,0 +1,4 @@
+include README.md THIRD_PARTY.md uv.lock
+recursive-include scripts *.sh
+recursive-include verification *.md *.json
+recursive-include src/aoe_dit/vendor/dit4sr LICENSE
