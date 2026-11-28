@@ -13,6 +13,7 @@ from torch.nn import functional as F
 from .backend import encode_image, load_vae
 from .checkpoints import sha256, write_json
 from .config import BASE_REPO, BASE_REVISION
+from .memory import memory_run
 from .mixing import TASKS
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -79,44 +80,46 @@ def prepare_cache(source, output, assets, profile, variants=1, seed=0, device="c
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"Use an empty cache output folder: {output}")
     output.mkdir(parents=True, exist_ok=True)
-    vae = vae if vae is not None else load_vae(assets, device)
-    records, sources = [], {}
-    for index, path in enumerate(images_in(source)):
-        digest = sha256(path)
-        sources[str(path.resolve())] = digest
-        image = read_image(path)
-        for variant in range(variants):
-            item_seed = seed + index * variants * 7 + variant * 7
-            hr = crop_hr(image, profile.hr_size, item_seed)
-            z_hr = encode_image(vae, image_tensor(hr).unsqueeze(0)).cpu().half()[0]
-            for task_index, task in enumerate((*TASKS, "mixed")):
-                lr, info = degrade(hr, task, profile.scale, item_seed + task_index + 1)
-                expanded = lr.resize(hr.size, Image.Resampling.BICUBIC)
-                z_lr = encode_image(vae, image_tensor(expanded).unsqueeze(0)).cpu().half()[0]
-                file = f"{index:06d}-{variant:03d}-{task}.safetensors"
-                save_file(
-                    {
-                        "hr": z_hr.contiguous(),
-                        "lr": z_lr.contiguous(),
-                        "image": image_tensor(lr).half().contiguous(),
-                    },
-                    str(output / file),
-                )
-                records.append({"file": file, "task": task, "source_sha256": digest, "degradation": info})
-        print(f"Cached {index + 1} HR images / {len(records)} task examples", flush=True)
-    manifest = {
-        "format": CACHE_VERSION,
-        "vae": f"{BASE_REPO}@{BASE_REVISION}",
-        "hr_size": profile.hr_size,
-        "scale": profile.scale,
-        "seed": seed,
-        "variants": variants,
-        "latent_encoding": "posterior_mode",
-        "sources": sources,
-        "records": records,
-    }
-    write_json(output / "manifest.json", manifest)
-    return manifest
+    with memory_run(profile, device, output / "memory.json") as guard:
+        vae = vae if vae is not None else load_vae(assets, guard.device)
+        records, sources = [], {}
+        for index, path in enumerate(images_in(source)):
+            digest = sha256(path)
+            sources[str(path.resolve())] = digest
+            image = read_image(path)
+            for variant in range(variants):
+                item_seed = seed + index * variants * 7 + variant * 7
+                hr = crop_hr(image, profile.hr_size, item_seed)
+                z_hr = encode_image(vae, image_tensor(hr).unsqueeze(0)).cpu().half()[0]
+                for task_index, task in enumerate((*TASKS, "mixed")):
+                    lr, info = degrade(hr, task, profile.scale, item_seed + task_index + 1)
+                    expanded = lr.resize(hr.size, Image.Resampling.BICUBIC)
+                    z_lr = encode_image(vae, image_tensor(expanded).unsqueeze(0)).cpu().half()[0]
+                    guard.sample("cache_encode")
+                    file = f"{index:06d}-{variant:03d}-{task}.safetensors"
+                    save_file(
+                        {
+                            "hr": z_hr.contiguous(),
+                            "lr": z_lr.contiguous(),
+                            "image": image_tensor(lr).half().contiguous(),
+                        },
+                        str(output / file),
+                    )
+                    records.append({"file": file, "task": task, "source_sha256": digest, "degradation": info})
+            print(f"Cached {index + 1} HR images / {len(records)} task examples", flush=True)
+        manifest = {
+            "format": CACHE_VERSION,
+            "vae": f"{BASE_REPO}@{BASE_REVISION}",
+            "hr_size": profile.hr_size,
+            "scale": profile.scale,
+            "seed": seed,
+            "variants": variants,
+            "latent_encoding": "posterior_mode",
+            "sources": sources,
+            "records": records,
+        }
+        write_json(output / "manifest.json", manifest)
+        return manifest
 
 
 class LatentCache:

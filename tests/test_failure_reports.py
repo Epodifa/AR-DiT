@@ -5,12 +5,12 @@ import json
 import pytest
 import torch
 
-from aoe_dit import evaluation, inference, training
+from aoe_dit import data, evaluation, inference, training
 from aoe_dit.checkpoints import write_json
 from aoe_dit.config import BASE_REPO, BASE_REVISION, get_profile
 
 
-@pytest.mark.parametrize("operation", ["train", "infer", "evaluate"])
+@pytest.mark.parametrize("operation", ["prepare", "train", "infer", "evaluate"])
 @pytest.mark.parametrize("failure", ["no_cuda", "load_oom"])
 def test_initialization_failure_keeps_memory_report(tmp_path, monkeypatch, operation, failure):
     profile = get_profile("32gb")
@@ -23,6 +23,7 @@ def test_initialization_failure_keeps_memory_report(tmp_path, monkeypatch, opera
 
     monkeypatch.setattr(training, "load_transformer", fail_load)
     monkeypatch.setattr(inference, "load_transformer", fail_load)
+    monkeypatch.setattr(data, "load_vae", fail_load)
     cache, eval_set, output = tmp_path / "cache", tmp_path / "eval", tmp_path / "output"
     write_json(
         cache / "manifest.json",
@@ -36,7 +37,9 @@ def test_initialization_failure_keeps_memory_report(tmp_path, monkeypatch, opera
     )
     write_json(eval_set / "manifest.json", {"format": "aoe-eval-v1", "scale": 4, "records": []})
     with pytest.raises(RuntimeError, match=expected):
-        if operation == "train":
+        if operation == "prepare":
+            data.prepare_cache(tmp_path / "images", output, tmp_path, profile, device=device)
+        elif operation == "train":
             training.run_training(tmp_path, cache, output, profile, steps=1, task="noise", device=device)
         elif operation == "infer":
             inference.restore_file(
