@@ -8,7 +8,7 @@ from safetensors.torch import load_file, save_file
 
 from .config import BACKBONE_ID, SOURCE_REVISION
 from .mixing import TASKS
-from .router import Router
+from .router import ARCHITECTURES, Router
 
 
 def sha256(path):
@@ -100,7 +100,7 @@ def save_router(router, folder, fingerprint, training, backbone=BACKBONE_ID):
     write_json(
         folder / "manifest.json",
         {
-            "format": "aoe-dit-router-v1",
+            "format": "aoe-dit-router-v2",
             "backbone": backbone,
             "bank_sha256": fingerprint,
             "router": router.specification(),
@@ -113,7 +113,8 @@ def save_router(router, folder, fingerprint, training, backbone=BACKBONE_ID):
 def load_router(folder, fingerprint, backbone=BACKBONE_ID):
     folder = Path(folder)
     metadata = json.loads((folder / "manifest.json").read_text())
-    if metadata.get("format") != "aoe-dit-router-v1" or metadata.get("backbone") != backbone:
+    version = metadata.get("format")
+    if version not in ("aoe-dit-router-v1", "aoe-dit-router-v2") or metadata.get("backbone") != backbone:
         raise ValueError("Router backbone or checkpoint format mismatch")
     if metadata.get("bank_sha256") != fingerprint:
         raise ValueError("Router was trained against a different expert bank")
@@ -121,6 +122,13 @@ def load_router(folder, fingerprint, backbone=BACKBONE_ID):
         raise ValueError("Router is not trained")
     if sha256(folder / "router.safetensors") != metadata["sha256"]:
         raise ValueError("Router checksum mismatch")
-    router = Router(**metadata["router"])
+    specification = dict(metadata["router"])
+    if version == "aoe-dit-router-v1":
+        if specification.get("architecture", "small") != "small":
+            raise ValueError("v1 router architecture must be small")
+        specification["architecture"] = "small"
+    elif specification.get("architecture") not in ARCHITECTURES:
+        raise ValueError("v2 router requires an explicit supported architecture")
+    router = Router(**specification)
     router.load_state_dict(load_file(str(folder / "router.safetensors")), strict=True)
     return router, metadata
