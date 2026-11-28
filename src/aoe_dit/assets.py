@@ -56,7 +56,19 @@ def fetch_assets(folder, component="all"):
             local_dir=folder / "base",
             allow_patterns=["vae/config.json", "vae/diffusion_pytorch_model.safetensors", "scheduler/*"],
         )
-        write_json(folder / "base_provenance.json", {"repo": BASE_REPO, "revision": BASE_REVISION})
+        files = (
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "scheduler/scheduler_config.json",
+        )
+        write_json(
+            folder / "base_provenance.json",
+            {
+                "repo": BASE_REPO,
+                "revision": BASE_REVISION,
+                "sha256": {name: sha256(folder / "base" / name) for name in files},
+            },
+        )
     return str(folder.resolve())
 
 
@@ -86,4 +98,10 @@ def verify_assets(folder):
         raise ValueError("Pretrained transformer checksum mismatch")
     if sha256(folder / "null_prompt.safetensors") != provenance["text_sha256"]:
         raise ValueError("Prompt checksum mismatch")
-    return provenance
+    base = json.loads((folder / "base_provenance.json").read_text())
+    if base["repo"] != BASE_REPO or base["revision"] != BASE_REVISION:
+        raise ValueError("Unexpected VAE/scheduler revision")
+    for name, expected in base["sha256"].items():
+        if sha256(folder / "base" / name) != expected:
+            raise ValueError(f"Base component checksum mismatch: {name}")
+    return {"dit": provenance, "base": base}

@@ -75,3 +75,18 @@ def test_budget_uses_decimal_gb_and_accounts_for_existing_gpu_usage():
     assert allowed == 29_000_000_000
     with pytest.raises(RuntimeError, match="available"):
         allocator_budget(total=8_000_000_000, free=1_000_000_000, reserved=0, budget_gb=32, reserve_gb=2)
+
+
+def test_preflight_preserves_failure_report_without_cuda(tmp_path, monkeypatch):
+    import json
+
+    from aoe_dit.config import get_profile
+    from aoe_dit.preflight import preflight
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    report = tmp_path / "preflight.json"
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        preflight(tmp_path, report, get_profile("32gb"))
+    data = json.loads(report.read_text())
+    assert data["status"] == "failed"
+    assert data["memory"]["cuda_measured"] is False

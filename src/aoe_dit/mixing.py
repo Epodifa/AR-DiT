@@ -145,5 +145,8 @@ class ExpertBank:
         # Upstream checkpoint contexts would outlive the per-forward mixture context.
         self.model.gradient_checkpointing = False
         self.model.transformer_blocks = nn.ModuleList(
-            [CheckpointBlock(block) for block in self.model.transformer_blocks]
+            [
+                block if isinstance(block, CheckpointBlock) else CheckpointBlock(block)
+                for block in self.model.transformer_blocks
+            ]
         )
