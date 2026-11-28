@@ -48,123 +48,46 @@ class MixedLinear(nn.Module):
                 nn.init.uniform_(self.bias[i], -bound, bound)
     
     def forward(self, x, coeffs):
+        """Mix basis maps globally, per sample, or per patch.
+
+        Spatial coefficients must be [B, K, H_p, W_p] for a [B, H_p*W_p, D]
+        token sequence. Resolution conversion belongs to the model, so a shape
+        mismatch raises instead of silently discarding regional information.
         """
-        Forward pass with coefficient mixing - optimized for all coefficient types.
-        
-        Args:
-            x: Input tensor [B, ..., in_features]
-            coeffs: Mixing coefficients. Can be:
-                   - Global coefficients [n_basis] 
-                   - Batch-specific coefficients [B, n_basis]
-                   - Spatial coefficients [B, n_basis, H, W]
-        """
-        orig_x_shape = x.shape
-        
-        # Handle global coefficients (1D) - simplest case
-        if coeffs.dim() == 1:  # [n_basis]
-            # Vectorized weight combining
-            weight_combined = (coeffs[:, None, None] * self.weight).sum(0)
-            
-            if self.bias is not None:
-                bias_combined = (coeffs[:, None] * self.bias).sum(0)
-                return F.linear(x, weight_combined, bias_combined)
-            else:
-                return F.linear(x, weight_combined, None)
-        
-        # Handle batch-specific coefficients (2D) - [B, n_basis]
-        elif coeffs.dim() == 2:
-            B = coeffs.shape[0]
-            
-            # For the common case where batch dimension is first
-            if x.shape[0] == B:
-                # Efficiently combine weights for each batch element using broadcasting
-                # Shape manipulations to enable broadcasting:
-                # coeffs: [B, n_basis, 1, 1] * weight: [1, n_basis, out, in]
-                coeffs_expanded = coeffs.view(B, self.n_basis, 1, 1)
-                weight_expanded = self.weight.unsqueeze(0)
-                
-                # Combine basis weights - result is [B, out, in]
-                weight_per_sample = (coeffs_expanded * weight_expanded).sum(1)
-                
-                # For bias
-                if self.bias is not None:
-                    # coeffs: [B, n_basis, 1] * bias: [1, n_basis, out]
-                    bias_expanded = self.bias.unsqueeze(0)
-                    bias_per_sample = (coeffs.unsqueeze(-1) * bias_expanded).sum(1)
-                    
-                    # Custom implementation of batched linear
-                    if len(orig_x_shape) == 2:  # [B, in]
-                        return torch.bmm(x.unsqueeze(1), weight_per_sample.transpose(1, 2)).squeeze(1) + bias_per_sample
-                    elif len(orig_x_shape) == 3:  # [B, L, in]
-                        return torch.bmm(x.reshape(B, -1, self.in_features), 
-                                        weight_per_sample.transpose(1, 2)).reshape(B, -1, self.out_features) + bias_per_sample.unsqueeze(1)
-                else:
-                    # Custom implementation of batched linear without bias
-                    if len(orig_x_shape) == 2:  # [B, in]
-                        return torch.bmm(x.unsqueeze(1), weight_per_sample.transpose(1, 2)).squeeze(1)
-                    elif len(orig_x_shape) == 3:  # [B, L, in]
-                        return torch.bmm(x.reshape(B, -1, self.in_features), 
-                                        weight_per_sample.transpose(1, 2)).reshape(B, -1, self.out_features)
-            
-            # Fall back to per-sample processing if shapes don't align
-            else:
-                results = []
-                for b in range(B):
-                    weight_combined = (coeffs[b:b+1, :, None, None] * self.weight).sum(1)
-                    if self.bias is not None:
-                        bias_combined = (coeffs[b:b+1, :, None] * self.bias).sum(1)
-                        results.append(F.linear(x[b:b+1], weight_combined.squeeze(0), bias_combined.squeeze(0)))
-                    else:
-                        results.append(F.linear(x[b:b+1], weight_combined.squeeze(0), None))
-                return torch.cat(results, dim=0)
-        
-        # Handle spatial coefficients (4D) - [B, n_basis, H, W]
-        elif coeffs.dim() == 4:
-            B, _, H, W = coeffs.shape
-            
-            # Check if input is in sequence format [B, L, D]
-            if len(orig_x_shape) == 3 and orig_x_shape[0] == B:
-                L = orig_x_shape[1]
-                
-                # Check if sequence length matches spatial dimensions
-                if H * W == L:
-                    # Reshape coefficients to sequence format: [B, L, n_basis]
-                    coeffs_seq = coeffs.view(B, self.n_basis, L).permute(0, 2, 1)
-                    
-                    # Initialize output
-                    output = torch.zeros(B, L, self.out_features, device=x.device, dtype=x.dtype)
-                    
-                    # Use batch matrix multiplication for efficiency
-                    for b in range(B):
-                        for i in range(self.n_basis):
-                            # Get coefficient for this basis across all positions: [L, 1]
-                            basis_coeff = coeffs_seq[b, :, i:i+1]
-                            # Apply this basis to all positions: [L, out]
-                            basis_output = F.linear(x[b], self.weight[i])
-                            # Scale by coefficient: [L, out]
-                            output[b] += basis_coeff * basis_output
-                    
-                    # Add bias if needed
-                    if self.bias is not None:
-                        for b in range(B):
-                            for i in range(self.n_basis):
-                                # Add bias for each basis, scaled by coefficient at each position
-                                output[b] += coeffs_seq[b, :, i:i+1] * self.bias[i]
-                    
-                    return output
-                
-                # If dimensions don't match, fall back to global coefficients
-                else:
-                    avg_coeffs = coeffs.mean(dim=[2, 3])  # [B, n_basis]
-                    return self.forward(x, avg_coeffs)
-            
-            # If input isn't in expected format, fall back to global coefficients
-            else:
-                avg_coeffs = coeffs.mean(dim=[2, 3])  # [B, n_basis]
-                return self.forward(x, avg_coeffs)
-        
-        else:
+        if x.ndim < 2 or x.shape[-1] != self.in_features:
+            raise ValueError(f"Expected x with last dimension {self.in_features}, got {x.shape}")
+        if coeffs.ndim == 1:
+            if coeffs.shape[0] != self.n_basis:
+                raise ValueError(f"Expected {self.n_basis} basis coefficients, got {coeffs.shape}")
+            weight = torch.einsum('k,koi->oi', coeffs, self.weight)
+            bias = None if self.bias is None else torch.einsum('k,ko->o', coeffs, self.bias)
+            return F.linear(x, weight, bias)
+
+        if coeffs.ndim not in (2, 4):
             raise ValueError(f"Unsupported coefficient shape: {coeffs.shape}")
+        if coeffs.shape[:2] != (x.shape[0], self.n_basis):
+            raise ValueError(f"Expected coefficient batch/basis {(x.shape[0], self.n_basis)}, got {coeffs.shape}")
+
+        if coeffs.ndim == 2:
+            # Avoid the old [B, K, out, in] broadcast temporary and support any
+            # number of feature-leading dimensions, including [B, H, W, D].
+            weight = torch.einsum('bk,koi->boi', coeffs, self.weight)
+            output = torch.bmm(x.reshape(x.shape[0], -1, self.in_features), weight.transpose(1, 2))
+            if self.bias is not None:
+                output = output + torch.einsum('bk,ko->bo', coeffs, self.bias).unsqueeze(1)
+            return output.reshape(*x.shape[:-1], self.out_features)
+
+        if x.ndim != 3 or coeffs.shape[2] * coeffs.shape[3] != x.shape[1]:
+            raise ValueError("Spatial coefficient grid must match the input token sequence")
+        coeffs_seq = coeffs.flatten(2).transpose(1, 2)
+        output = None
+        # Mix linear outputs: this is equivalent to mixing weights at each
+        # patch, without allocating [B, tokens, out, in] effective weights.
+        for k in range(self.n_basis):
+            basis_output = F.linear(x, self.weight[k], None if self.bias is None else self.bias[k])
+            contribution = basis_output * coeffs_seq[..., k:k + 1].to(basis_output.dtype)
+            output = contribution if output is None else output + contribution
+        return output
 
 
 class MixedAttention(nn.Module):
@@ -397,7 +320,7 @@ class AdaptiveExpertFusion(nn.Module):
         )
         
         # Normalize
-        return mixed_coeffs / (mixed_coeffs.sum(dim=1, keepdim=True) + 1e-6)
+        return mixed_coeffs / mixed_coeffs.sum(dim=1, keepdim=True).clamp_min(torch.finfo(mixed_coeffs.dtype).tiny)
 
 
 class EfficientContentProcessor(nn.Module):
@@ -518,13 +441,13 @@ class OptimizedSpatialCoefficientGenerator(nn.Module):
         # Combine features and timestep information at the bottleneck
         middle = self.middle(torch.cat([enc2, t_spatial], dim=1))
         
-        # Decoder path with skip connections
-        # Upsample and concatenate with skip connection
-        dec1 = self.dec1(torch.cat([
-            # Upsample middle features to match skip1 spatial dimensions 
-            F.interpolate(middle, size=skip1.shape[2:], mode='bilinear', align_corners=False),
-            skip1
-        ], dim=1))
+        # The transposed convolution already upsamples. Fuse at the
+        # bottleneck resolution so the decoder does not double the image size.
+        skip_low = F.adaptive_avg_pool2d(skip1, middle.shape[2:])
+        dec1 = self.dec1(torch.cat([middle, skip_low], dim=1))
+        # MaxPool rounds odd dimensions down; restore the exact input grid.
+        if dec1.shape[2:] != skip1.shape[2:]:
+            dec1 = F.interpolate(dec1, size=skip1.shape[2:], mode='bilinear', align_corners=False)
         
         # Final spatial logits
         spatial_logits = self.final(dec1)
@@ -550,151 +473,67 @@ class EnhancedExpertRegularizer(nn.Module):
         self.entropy_weight = entropy_weight
         self.z_loss_weight = z_loss_weight
     
-    def forward(self, coeffs):
+    def forward(self, coeffs, logits=None):
+        """Regularize the actual routing probabilities [B, K] or [B, K, H, W].
+
+        Optional logits are unnormalized router scores [B, K, ...]. Z-loss is
+        undefined from probabilities alone, so it is zero when logits are absent.
+        AR_DiT supplies its timestep and global-content router logits.
         """
-        Calculate enhanced regularization losses for better expert utilization.
-        
-        Args:
-            coeffs: Coefficients. Can be:
-                   - Global coefficients [B, n_basis]
-                   - Spatial coefficients [B, n_basis, H, W]
-                   
-        Returns:
-            Dictionary of regularization losses and metrics
-        """
-        if coeffs.dim() == 2:  # Global coefficients [B, n_basis]
-            B = coeffs.shape[0]
-            
-            # 1. Load Balancing - ensure experts are used equally across batch
-            # Calculate mean usage across batch
-            mean_usage = coeffs.mean(0)  # [n_basis]
-            
-            # Use KL divergence for better balancing (from Switch Transformer)
-            target_usage = torch.ones_like(mean_usage) / self.n_basis
-            balance_loss = F.kl_div(
-                F.log_softmax(mean_usage.unsqueeze(0), dim=-1),
-                target_usage.unsqueeze(0),
-                reduction='batchmean'
-            ) * self.balance_weight
-            
-            # 2. Minimum Usage - ensure no expert is neglected
-            # More smooth version using softplus instead of ReLU
-            below_threshold = F.softplus(self.min_usage - mean_usage)
-            min_usage_loss = below_threshold.sum()
-            
-            # 3. Z-Loss - prevent large logits (from Switch Transformer/GShard)
-            # This stabilizes training by preventing extreme routing decisions
-            z_loss = self.z_loss_weight * torch.mean(torch.square(torch.logsumexp(coeffs, dim=-1)))
-            
-            # 4. Batch Diversity - encourage different samples to use different experts
-            batch_diversity = 0
-            if B > 1:
-                # Calculate cosine similarity between different batch elements
-                norm_coeffs = F.normalize(coeffs, p=2, dim=1)
-                sim_matrix = torch.mm(norm_coeffs, norm_coeffs.transpose(0, 1))
-                
-                # Mask out self-similarities
-                mask = torch.eye(B, device=coeffs.device)
-                sim_matrix = sim_matrix * (1 - mask)
-                
-                # Average similarity (lower is better)
-                batch_diversity = sim_matrix.sum() / (B * (B - 1) + 1e-8)
-            
-            diversity_loss = batch_diversity * self.diversity_weight
-            
-            # 5. Entropy Loss - encourage confidence in expert selection
-            # Add small epsilon to prevent log(0)
-            entropy = -(coeffs * torch.log(coeffs + 1e-10)).sum(1).mean() * self.entropy_weight
-            
-            # Total regularization loss
-            total_loss = balance_loss + min_usage_loss + diversity_loss + entropy + z_loss
-            
-            return {
-                'reg_loss': total_loss,
-                'balance_loss': balance_loss,
-                'min_usage_loss': min_usage_loss,
-                'diversity_loss': diversity_loss,
-                'entropy': entropy,
-                'z_loss': z_loss,
-                'expert_usage': mean_usage.detach(),
-                'usage_std': mean_usage.std().detach()
-            }
-            
-        elif coeffs.dim() == 4:  # Spatial coefficients [B, n_basis, H, W]
-            B, K, H, W = coeffs.shape
-            
-            # Calculate mean usage across batch and spatial dimensions
-            mean_usage = coeffs.mean(dim=[0, 2, 3])  # [n_basis]
-            
-            # More effective load balancing using KL divergence
-            target_usage = torch.ones_like(mean_usage) / self.n_basis
-            balance_loss = F.kl_div(
-                F.log_softmax(mean_usage.unsqueeze(0), dim=-1),
-                target_usage.unsqueeze(0),
-                reduction='batchmean'
-            ) * self.balance_weight
-            
-            # Smooth minimum usage penalty
-            below_threshold = F.softplus(self.min_usage - mean_usage)
-            min_usage_loss = below_threshold.sum()
-            
-            # Spatial diversity - vectorized implementation for efficiency
-            spatial_diversity = 0
-            
-            # Reshape to [B, n_basis, H*W]
-            flattened = coeffs.view(B, K, -1)
-            
-            # Randomly sample spatial positions to avoid expensive full correlation
-            # This makes spatial diversity calculation more efficient for large spatial dims
-            num_positions = min(100, H*W)  # Cap number of positions we analyze
-            if H*W > num_positions:
-                # Random indices
-                indices = torch.randperm(H*W, device=coeffs.device)[:num_positions]
-                sampled = flattened[:, :, indices]  # [B, K, num_positions]
-            else:
-                sampled = flattened
-            
-            # Compute spatial correlation efficiently using batch operations
-            # [B, num_positions, K] @ [B, K, num_positions] -> [B, num_positions, num_positions]
-            for b in range(B):
-                norm_flat = F.normalize(sampled[b].transpose(0, 1), p=2, dim=1)  # [num_positions, K]
-                correlations = torch.mm(norm_flat, norm_flat.transpose(0, 1))  # [num_positions, num_positions]
-                
-                # Mask out self-correlations 
-                mask = torch.eye(correlations.size(0), device=correlations.device)
-                masked_corr = correlations * (1 - mask)
-                
-                # Compute mean - vectorized
-                if correlations.size(0) > 1:
-                    spatial_diversity += masked_corr.sum() / (correlations.size(0) * (correlations.size(0) - 1) + 1e-8)
-            
-            spatial_diversity = spatial_diversity / B  # Average over batch
-            diversity_loss = spatial_diversity * self.diversity_weight
-            
-            # Z-Loss to prevent extreme routing values
-            z_loss = self.z_loss_weight * torch.mean(torch.square(torch.logsumexp(coeffs.view(B, K, -1), dim=1)))
-            
-            # Entropy Loss - for confidence in routing decisions
-            # First reshape to [B*H*W, K] for entropy calculation
-            coeffs_flat = coeffs.permute(0, 2, 3, 1).reshape(-1, K)
-            entropy = -(coeffs_flat * torch.log(coeffs_flat + 1e-10)).sum(1).mean() * self.entropy_weight
-            
-            # Total regularization loss
-            total_loss = balance_loss + min_usage_loss + diversity_loss + entropy + z_loss
-            
-            return {
-                'reg_loss': total_loss,
-                'balance_loss': balance_loss,
-                'min_usage_loss': min_usage_loss,
-                'diversity_loss': diversity_loss,
-                'entropy': entropy,
-                'z_loss': z_loss,
-                'expert_usage': mean_usage.detach(),
-                'usage_std': mean_usage.std().detach(),
-                'spatial_diversity': spatial_diversity.detach()
-            }
-        else:
+        if coeffs.ndim not in (2, 4) or coeffs.shape[1] != self.n_basis:
             raise ValueError(f"Unsupported coefficient shape: {coeffs.shape}")
+        # Logarithms and entropy reductions are kept in fp32 under mixed precision.
+        probs = coeffs.float() if coeffs.dtype in (torch.float16, torch.bfloat16) else coeffs
+        tiny = torch.finfo(probs.dtype).tiny
+        mean_dims = (0,) if probs.ndim == 2 else (0, 2, 3)
+        mean_usage = probs.mean(dim=mean_dims)
+        target_usage = torch.full_like(mean_usage, 1.0 / self.n_basis)
+        # kl_div expects log probabilities, not log_softmax(probabilities).
+        # https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.kl_div.html
+        balance_loss = F.kl_div(
+            mean_usage.clamp_min(tiny).log().unsqueeze(0),
+            target_usage.unsqueeze(0), reduction='batchmean'
+        ) * self.balance_weight
+        min_usage_loss = F.relu(self.min_usage - mean_usage).square().sum()
+
+        # Preserve the original diversity objective: across samples in global
+        # mode, across a bounded sample of positions within each spatial map.
+        if probs.ndim == 2:
+            vectors = probs.unsqueeze(0)
+        else:
+            vectors = probs.flatten(2).transpose(1, 2)
+            if vectors.shape[1] > 100:
+                indices = torch.randperm(vectors.shape[1], device=probs.device)[:100]
+                vectors = vectors[:, indices]
+        count = vectors.shape[1]
+        diversity = probs.new_zeros(())
+        if count > 1:
+            normalized = F.normalize(vectors, p=2, dim=-1)
+            correlations = normalized @ normalized.transpose(-2, -1)
+            off_diagonal = ~torch.eye(count, dtype=torch.bool, device=probs.device)
+            diversity = correlations[:, off_diagonal].mean()
+        diversity_loss = diversity * self.diversity_weight
+        entropy = -(probs * probs.clamp_min(tiny).log()).sum(1).mean() * self.entropy_weight
+
+        z_loss = probs.new_zeros(())
+        if logits is not None:
+            if logits.ndim < 2 or logits.shape[:2] != probs.shape[:2]:
+                raise ValueError("Router logits must have shape [B, n_basis, ...]")
+            scores = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
+            z_loss = scores.logsumexp(dim=1).square().mean() * self.z_loss_weight
+        result = {
+            'reg_loss': balance_loss + min_usage_loss + diversity_loss + entropy + z_loss,
+            'balance_loss': balance_loss,
+            'min_usage_loss': min_usage_loss,
+            'diversity_loss': diversity_loss,
+            'entropy': entropy,
+            'z_loss': z_loss,
+            'expert_usage': mean_usage.detach(),
+            'usage_std': mean_usage.std(unbiased=False).detach(),
+        }
+        if probs.ndim == 4:
+            result['spatial_diversity'] = diversity.detach()
+        return result
 
 
 class FinalLayer(nn.Module):
@@ -734,7 +573,11 @@ class FinalLayer(nn.Module):
 
 class AR_DiT(nn.Module):
     """
-    Adaptive Region Diffusion Transformer (AR-DiT) model with expert mixing based on both timestep and content.
+    Adaptive Remix Diffusion Transformer with timestep, content and region routing.
+
+    n_experts partitions diffusion time; n_basis is the number of shared weight
+    bases. In spatial mode, the fused global distribution is a prior for local
+    patch coefficients, and the same routing is used through the output layer.
     """
     def __init__(
         self,
@@ -757,6 +600,8 @@ class AR_DiT(nn.Module):
         reg_diversity_weight=0.5
     ):
         super().__init__()
+        if not isinstance(n_basis, int) or n_basis < 1 or not isinstance(n_experts, int) or n_experts < 1:
+            raise ValueError("n_basis and n_experts must be positive integers")
         self.learn_sigma = learn_sigma
         self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
@@ -801,7 +646,7 @@ class AR_DiT(nn.Module):
         
         # Timestep-specific expert embedding (similar to RemixDiT)
         self.n_timesteps = 1000
-        self.n_timesteps_per_expert = self.n_timesteps // n_experts
+        self.n_timesteps_per_expert = self.n_timesteps / n_experts
         self.timestep_coefficients = nn.Embedding(n_experts, n_basis)
         
         # Enhanced expert utilization regularizer
@@ -817,21 +662,24 @@ class AR_DiT(nn.Module):
         self.initialize_weights()
         
         # Initialize timestep coefficients with prior
-        prior = torch.eye(n_basis)
-        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // n_basis, 0)
+        with torch.no_grad():
+            self.timestep_coefficients.weight.copy_(self._initial_timestep_coefficients())
+
+    def _prior_targets(self):
+        # Contiguous time groups, including non-divisible expert/basis counts.
+        indices = torch.arange(self.n_experts, device=self.timestep_coefficients.weight.device)
+        return indices * self.n_basis // self.n_experts
+
+    def _initial_timestep_coefficients(self):
+        prior = F.one_hot(self._prior_targets(), num_classes=self.n_basis)
         emb_init = torch.randn_like(self.timestep_coefficients.weight)
-        prior_strength = 3.0
-        emb_init = emb_init + prior * emb_init.std() * prior_strength
-        self.timestep_coefficients.weight.data.copy_(emb_init)
+        return emb_init + prior.to(emb_init.dtype) * emb_init.std(unbiased=False) * 3.0
     
     def get_prior_loss(self):
         """
         Compute the prior loss for the coefficients.
         """
-        prior = torch.eye(self.n_basis, device=self.timestep_coefficients.weight.device)
-        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // self.n_basis, 0)
-        prior = prior.max(1)[1]
-        return F.cross_entropy(self.timestep_coefficients.weight, prior, reduction='none')
+        return F.cross_entropy(self.timestep_coefficients.weight, self._prior_targets(), reduction='none')
     
     def initialize_weights(self):
         # Initialize transformer layers
@@ -857,6 +705,19 @@ class AR_DiT(nn.Module):
         # Initialize timestep embedding MLP
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
+
+        # Restore adaLN-Zero after the generic Linear initialization, as in DiT:
+        # https://github.com/facebookresearch/DiT/blob/main/models.py
+        for block in self.blocks:
+            nn.init.zeros_(block.adaLN_modulation[-1].weight)
+            nn.init.zeros_(block.adaLN_modulation[-1].bias)
+        nn.init.zeros_(self.final_layer.adaLN_modulation[-1].weight)
+        nn.init.zeros_(self.final_layer.adaLN_modulation[-1].bias)
+        nn.init.zeros_(self.final_layer.linear.weight)
+        nn.init.zeros_(self.final_layer.linear.bias)
+        # Equal timestep/content weighting at initialization.
+        nn.init.zeros_(self.adaptive_fusion.fusion_network[-1].weight)
+        nn.init.zeros_(self.adaptive_fusion.fusion_network[-1].bias)
     
     def unpatchify(self, x):
         """
@@ -881,16 +742,23 @@ class AR_DiT(nn.Module):
         y: (N,) tensor of class labels
         
         Returns:
-            Dictionary containing output tensor and coefficient information
+            Dictionary containing output tensor and coefficient information.
+            spatial_coeffs is [B, n_basis, H/patch_size, W/patch_size] when enabled.
         """
         B = x.shape[0]
+        if t.shape != (B,) or y.shape != (B,):
+            raise ValueError("t and y must have one entry per input sample")
+        if not torch.isfinite(t).all() or ((t < 0) | (t >= self.n_timesteps)).any():
+            raise ValueError(f"Timesteps must be finite and in [0, {self.n_timesteps})")
         
         # Get timestep-based coefficients
-        model_id = t // self.n_timesteps_per_expert
-        timestep_coeffs = F.softmax(self.timestep_coefficients(model_id), dim=1)  # [B, n_basis]
+        model_id = (t.float() * self.n_experts / self.n_timesteps).floor().long().clamp_max(self.n_experts - 1)
+        timestep_logits = self.timestep_coefficients(model_id)
+        timestep_coeffs = F.softmax(timestep_logits, dim=1)  # [B, n_basis]
         
         # Get content-based coefficients
-        content_coeffs = F.softmax(self.content_processor(x), dim=1)  # [B, n_basis]
+        content_logits = self.content_processor(x)
+        content_coeffs = F.softmax(content_logits, dim=1)  # [B, n_basis]
         
         # Get timestep embeddings for spatial coefficients
         t_emb = self.t_embedder(t)  # [B, D]
@@ -903,6 +771,15 @@ class AR_DiT(nn.Module):
         # Blend coefficients using adaptive expert fusion
         mixed_coeffs = self.adaptive_fusion(timestep_coeffs, content_coeffs)
         global_coeffs = mixed_coeffs  # Already normalized in the fusion module
+
+        if spatial_coeffs is not None:
+            # Average each image patch, never the whole image. Global time/content
+            # routing supplies a prior and local routing supplies regional evidence.
+            # https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.adaptive_avg_pool2d.html
+            spatial_coeffs = F.adaptive_avg_pool2d(spatial_coeffs, self.x_embedder.grid_size)
+            tiny = torch.finfo(spatial_coeffs.dtype).tiny
+            routing_logits = spatial_coeffs.clamp_min(tiny).log() + global_coeffs.clamp_min(tiny).log()[:, :, None, None]
+            spatial_coeffs = F.softmax(routing_logits, dim=1)
         
         # Set coeffs to spatial or global based on config
         coeffs = spatial_coeffs if self.use_spatial_coeffs else global_coeffs
@@ -918,17 +795,16 @@ class AR_DiT(nn.Module):
         for block in self.blocks:
             x = block(x, c, coeffs)
         
-        # Use global coefficients for final layer (as it operates on the entire sequence)
-        final_coeffs = global_coeffs.mean(dim=0)  # [n_basis]
-        
-        # Final layer and unpatchify
-        x = self.final_layer(x, c, final_coeffs)
+        # Keep per-sample/per-region routing through the final projection.
+        x = self.final_layer(x, c, coeffs)
         output = self.unpatchify(x)
         
         # Calculate regularization losses if enabled
         reg_info = None
         if self.use_expert_regularization and self.training:
-            reg_info = self.regularizer(spatial_coeffs if self.use_spatial_coeffs else global_coeffs)
+            reg_info = self.regularizer(
+                coeffs, logits=torch.stack([timestep_logits, content_logits], dim=-1)
+            )
         
         # Create output dictionary
         result = {
@@ -1047,12 +923,7 @@ class AR_DiT(nn.Module):
                 unhandled_keys.add(k)
         
         # Initialize with prior for timestep coefficients
-        prior = torch.eye(self.n_basis, device=self.timestep_coefficients.weight.device)
-        prior = prior.repeat_interleave(self.timestep_coefficients.weight.shape[0] // self.n_basis, 0)
-        emb_init = torch.randn_like(self.timestep_coefficients.weight)
-        prior_strength = 3.0
-        emb_init = emb_init + prior * emb_init.std() * prior_strength
-        new_state_dict['timestep_coefficients.weight'] = emb_init
+        new_state_dict['timestep_coefficients.weight'] = self._initial_timestep_coefficients()
         
         # Track model parameters that aren't initialized from DiT
         model_keys = set(self.state_dict().keys())
