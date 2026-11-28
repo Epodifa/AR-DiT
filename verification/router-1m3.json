@@ -1,0 +1,62 @@
+{
+  "verified_at_utc": "2026-11-28T18:03:36.143264+00:00",
+  "implementation_commit": "40d8efd27908fb250b52cb28e4ebe1fc3d22c8f8",
+  "status": "passed_cpu_contracts",
+  "default_architecture": "residual",
+  "default_profiles": [
+    "32gb",
+    "80gb"
+  ],
+  "parameter_counts": {
+    "residual": {
+      "constant": 3,
+      "time": 71171,
+      "input": 1322627,
+      "both": 1326979
+    },
+    "small": {
+      "constant": 3,
+      "time": 1347,
+      "input": 61539,
+      "both": 62627
+    }
+  },
+  "pytest": {
+    "passed": 73,
+    "failed": 0,
+    "skipped": 0,
+    "seconds": 34.67,
+    "command": "python -m pytest -q"
+  },
+  "ruff_check": "passed",
+  "ruff_format": "passed",
+  "shell_launchers_syntax": "passed",
+  "wheel_and_sdist": "built and inspected, including upstream license",
+  "installed_wheel_smoke": {
+    "residual": {
+      "status": "passed",
+      "router_parameters": 1326979,
+      "expert_bank_frozen": true
+    },
+    "small": {
+      "status": "passed",
+      "router_parameters": 62627,
+      "expert_bank_frozen": true
+    }
+  },
+  "github_linux_ci": {
+    "status": "success",
+    "commit": "40d8efd27908fb250b52cb28e4ebe1fc3d22c8f8",
+    "url": "https://github.com/Epodifa/AoE-DiT/actions/runs/46173515512"
+  },
+  "full_pretrained_cpu_router_check": "pretrained-router-1m3.json",
+  "cuda_measured": false,
+  "vram_32gb_measured": false,
+  "vram_80gb_measured": false,
+  "restoration_quality_measured": false,
+  "limits": [
+    "Profile integration tests use small DiT/VAE instances with the full residual router.",
+    "Full pretrained CPU check uses synthetic small latents and probe-only experts.",
+    "Physical CUDA peak memory, task specialization, real-photo quality and convergence require separate experiments."
+  ]
+}

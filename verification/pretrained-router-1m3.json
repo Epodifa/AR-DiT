@@ -1,0 +1,84 @@
+{
+  "status": "passed",
+  "purpose": "Full pretrained backbone CPU router gradient and sampling check; synthetic inputs, not restoration quality or VRAM validation",
+  "verified_at_utc": "2026-11-28T18:02:49.653194+00:00",
+  "backbone": "acceptee/DiT4SR@d8603cec2fee0e8d5a502840b09439f7b168c31c/dit4sr_q/transformer",
+  "source_revision": "fbd464067b5ab01a3fd5cde9e1439ef052d054e9",
+  "cuda_measured": false,
+  "dtype": "bfloat16 with CPU autocast",
+  "rank": 8,
+  "target_layers": 196,
+  "microbatch": 1,
+  "accumulation": 1,
+  "latent_shape": [
+    1,
+    16,
+    8,
+    8
+  ],
+  "router_image_shape": [
+    1,
+    3,
+    128,
+    128
+  ],
+  "text_shape": [
+    1,
+    154,
+    4096
+  ],
+  "router": {
+    "experts": 3,
+    "mode": "both",
+    "width": 256,
+    "architecture": "residual"
+  },
+  "router_parameters": 1326979,
+  "scheduler": "FlowMatchEulerDiscreteScheduler(shift=3), diagnostic constructor, not the gated scheduler asset",
+  "synthetic_probe_experts": true,
+  "router_update_loss": 1.6825132369995117,
+  "frozen_state_sha256": "e30d134e25e69aa3c58ac1e0d2ae386bfb3091bb33782b8ed107d576513a8b7d",
+  "frozen_state_unchanged": true,
+  "router_gradient_l1": {
+    "encoder": 0.8452451220109651,
+    "head": 0.20635720749851316
+  },
+  "routing": [
+    {
+      "t": 1000.0,
+      "alpha": [
+        [
+          0.2578125,
+          0.322265625,
+          0.419921875
+        ]
+      ]
+    },
+    {
+      "t": 751.12109375,
+      "alpha": [
+        [
+          0.255859375,
+          0.322265625,
+          0.423828125
+        ]
+      ]
+    },
+    {
+      "t": 8.928571701049805,
+      "alpha": [
+        [
+          0.255859375,
+          0.31640625,
+          0.427734375
+        ]
+      ]
+    }
+  ],
+  "seconds": 164.3845238329377,
+  "initialization_seed": 29,
+  "router_update_seed": 6,
+  "sampling_seed": 42,
+  "implementation_commit": "40d8efd27908fb250b52cb28e4ebe1fc3d22c8f8",
+  "checkpoint_sha256": "92bf59b6df9a227d51de60d9bf600a6236d1a9611e0a48359d099af45bc0487b"
+}

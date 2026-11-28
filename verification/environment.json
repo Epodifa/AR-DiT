@@ -1,5 +1,5 @@
 {
-  "verified_at_utc": "2026-11-28T17:19:15.696873+00:00",
+  "verified_at_utc": "2026-11-28T18:03:36.143264+00:00",
   "platform": "Darwin",
   "architecture": "arm64",
   "python": "3.12.16",
@@ -10,7 +10,7 @@
   "base_components_downloaded": false,
   "base_download_blocker": "Hugging Face gated SD3.5 access/authentication required (HTTP 401)",
   "real_restoration_quality_measured": false,
-  "cpu_contract_tests_passed": 49,
+  "cpu_contract_tests_passed": 73,
   "wheel_smoke_passed": true,
   "profiles": {
     "32gb": {
@@ -42,5 +42,9 @@
   },
   "cuda_boundary_tests_simulated": true,
   "bf16_cpu_backward_verified": true,
-  "full_pretrained_bf16_cpu_contract_verified": true
+  "full_pretrained_bf16_cpu_contract_verified": true,
+  "default_router_architecture": "residual",
+  "default_router_parameters": 1326979,
+  "full_pretrained_residual_router_cpu_verified": true,
+  "router_verification_record": "router-1m3.json"
 }
