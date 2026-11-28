@@ -21,7 +21,7 @@ from .checkpoints import (
 )
 from .config import BACKBONE_ID
 from .data import LatentCache
-from .memory import MemoryGuard, autocast_context
+from .memory import autocast_context, memory_run
 from .mixing import ExpertBank
 from .router import Router
 
@@ -119,72 +119,79 @@ def run_training(
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a new output directory; --resume reads a prior checkpoint")
     output.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(seed)
-    guard = MemoryGuard(profile, device)
-    dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
-    dataset = LatentCache(cache, task=task, hr_size=profile.hr_size, scale=profile.scale)
-    model = load_transformer(assets, device, dtype)
-    bank = ExpertBank(model, profile.rank)
-    if profile.checkpointing:
-        bank.enable_checkpointing()
-    scheduler = load_scheduler(assets)
-    text, pooled = load_text(assets, text_path)
-    text, pooled = text.to(device, dtype), pooled.to(device, dtype)
-    fingerprint = None
-    start_step = 0
-    router = None
-    if task:
-        if resume:
-            previous = load_expert(bank, task, resume)
-            start_step = previous["training"]["steps"]
-        parameters = bank.train_expert(task)
-    else:
-        load_bank(bank, bank_dir)
-        fingerprint = bank_fingerprint(bank_dir)
-        if resume:
-            router, previous = load_router(resume, fingerprint)
-            if router.mode != mode:
-                raise ValueError("Resume router mode differs from --mode")
-            start_step = previous["training"]["steps"]
+    with memory_run(profile, device, output / "memory.json") as guard:
+        torch.manual_seed(seed)
+        device = guard.device
+        dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
+        dataset = LatentCache(cache, task=task, hr_size=profile.hr_size, scale=profile.scale)
+        model = load_transformer(assets, device, dtype)
+        bank = ExpertBank(model, profile.rank)
+        if profile.checkpointing:
+            bank.enable_checkpointing()
+        scheduler = load_scheduler(assets)
+        text, pooled = load_text(assets, text_path)
+        text, pooled = text.to(device, dtype), pooled.to(device, dtype)
+        fingerprint = None
+        start_step = 0
+        router = None
+        if task:
+            if resume:
+                previous = load_expert(bank, task, resume)
+                start_step = previous["training"]["steps"]
+            parameters = bank.train_expert(task)
         else:
-            router = Router(mode=mode)
-        router = router.to(device).train()
-        parameters = list(router.parameters())
-    learning_rate = learning_rate or (1e-4 if task else 3e-4)
-    optimizer = torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=0.01, foreach=False)
-    cache_digest = sha256(Path(cache) / "manifest.json")
-    text_digest = sha256(text_path or Path(assets) / "null_prompt.safetensors")
-    training = {
-        "seed": seed,
-        "objective": objective,
-        "profile": profile.to_dict(),
-        "cache_manifest_sha256": cache_digest,
-        "text_sha256": text_digest,
-        "learning_rate": learning_rate,
-        "backbone": BACKBONE_ID,
-    }
-    if resume:
-        for key in ("seed", "objective", "profile", "cache_manifest_sha256", "text_sha256", "learning_rate"):
-            if previous["training"].get(key) != training[key]:
-                raise ValueError(f"Resume training configuration mismatch: {key}")
-        optimizer.load_state_dict(
-            torch.load(Path(resume) / "optimizer.pt", map_location=device, weights_only=True)
+            load_bank(bank, bank_dir)
+            fingerprint = bank_fingerprint(bank_dir)
+            if resume:
+                router, previous = load_router(resume, fingerprint)
+                if router.mode != mode:
+                    raise ValueError("Resume router mode differs from --mode")
+                start_step = previous["training"]["steps"]
+            else:
+                router = Router(mode=mode)
+            router = router.to(device).train()
+            parameters = list(router.parameters())
+        learning_rate = learning_rate or (1e-4 if task else 3e-4)
+        optimizer = torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=0.01, foreach=False)
+        cache_digest = sha256(Path(cache) / "manifest.json")
+        text_digest = sha256(text_path or Path(assets) / "null_prompt.safetensors")
+        training = {
+            "seed": seed,
+            "objective": objective,
+            "profile": profile.to_dict(),
+            "cache_manifest_sha256": cache_digest,
+            "text_sha256": text_digest,
+            "learning_rate": learning_rate,
+            "backbone": BACKBONE_ID,
+        }
+        if resume:
+            for key in (
+                "seed",
+                "objective",
+                "profile",
+                "cache_manifest_sha256",
+                "text_sha256",
+                "learning_rate",
+            ):
+                if previous["training"].get(key) != training[key]:
+                    raise ValueError(f"Resume training configuration mismatch: {key}")
+            optimizer.load_state_dict(
+                torch.load(Path(resume) / "optimizer.pt", map_location=device, weights_only=True)
+            )
+        if steps <= start_step:
+            raise ValueError("--steps is total target steps and must exceed resume step")
+        write_json(
+            output / "run.json",
+            {
+                **training,
+                "steps": steps,
+                "task": task,
+                "mode": mode,
+                "trainable_parameters": sum(p.numel() for p in parameters),
+            },
         )
-    if steps <= start_step:
-        raise ValueError("--steps is total target steps and must exceed resume step")
-    write_json(
-        output / "run.json",
-        {
-            **training,
-            "steps": steps,
-            "task": task,
-            "mode": mode,
-            "trainable_parameters": sum(p.numel() for p in parameters),
-        },
-    )
-    guard.sample("loaded")
-    timer = time.monotonic()
-    try:
+        guard.sample("loaded")
+        timer = time.monotonic()
         with (output / "loss.jsonl").open("w") as log:
             for step in range(start_step, steps):
                 batch_generator = torch.Generator().manual_seed(seed + step * profile.accumulation * 2)
@@ -224,6 +231,4 @@ def run_training(
                         save_router(router, checkpoint, fingerprint, metadata)
                     torch.save(optimizer.state_dict(), checkpoint / "optimizer.pt")
                     write_json(output / "latest.json", {"checkpoint": checkpoint.name})
-    finally:
-        write_json(output / "memory.json", guard.report())
-    return str(checkpoint.resolve())
+        return str(checkpoint.resolve())

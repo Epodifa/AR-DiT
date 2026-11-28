@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from .checkpoints import sha256, write_json
 from .data import assert_disjoint, crop_hr, degrade, image_tensor, images_in, read_image
 from .inference import Restorer
+from .memory import memory_run
 from .mixing import TASKS
 
 
@@ -118,9 +119,9 @@ def evaluate(
         import lpips
 
         lpips_model = lpips.LPIPS(net="alex").eval().requires_grad_(False)
-    restorer = Restorer(assets, bank_dir, router_dir, profile, device, policy=policy)
     results = []
-    try:
+    with memory_run(profile, device, output / "memory.json") as guard:
+        restorer = Restorer(assets, bank_dir, router_dir, profile, device, policy=policy, guard=guard)
         for index, record in enumerate(manifest["records"]):
             start = time.monotonic()
             prediction, trace = restorer.restore(read_image(folder / record["input"]), seed + index, overlap)
@@ -142,8 +143,6 @@ def evaluate(
             results.append(result)
             write_json(output / f"{index:06d}.routing.json", trace)
             print(json.dumps(result), flush=True)
-    finally:
-        write_json(output / "memory.json", restorer.guard.report())
     report = {
         "policy": policy,
         "seed": seed,

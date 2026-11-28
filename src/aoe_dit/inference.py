@@ -11,7 +11,7 @@ from .assets import load_text
 from .backend import decode_latent, encode_image, load_scheduler, load_transformer, load_vae, predict_velocity
 from .checkpoints import bank_fingerprint, load_bank, load_router, sha256, write_json
 from .data import blend_tiles, image_tensor, read_image, square_tiles, tensor_image
-from .memory import MemoryGuard, autocast_context
+from .memory import MemoryGuard, autocast_context, memory_run
 from .mixing import ExpertBank
 
 
@@ -79,10 +79,19 @@ def denoise(
 
 class Restorer:
     def __init__(
-        self, assets, bank_dir, router_dir, profile, device="cuda", text_path=None, policy="learned"
+        self,
+        assets,
+        bank_dir,
+        router_dir,
+        profile,
+        device="cuda",
+        text_path=None,
+        policy="learned",
+        guard=None,
     ):
+        self.guard = guard if guard is not None else MemoryGuard(profile, device)
+        device = self.guard.device
         self.profile, self.device, self.policy = profile, device, policy
-        self.guard = MemoryGuard(profile, device)
         self.dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
         self.model = load_transformer(assets, device, self.dtype)
         self.bank = None
@@ -167,13 +176,11 @@ def restore_file(
     if output_path.exists():
         raise FileExistsError(f"Output image exists: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    restorer = Restorer(assets, bank_dir, router_dir, profile, device, text_path, policy)
-    try:
+    with memory_run(profile, device, output_path.with_suffix(".memory.json")) as guard:
+        restorer = Restorer(assets, bank_dir, router_dir, profile, device, text_path, policy, guard=guard)
         result, traces = restorer.restore(read_image(input_path), seed, overlap)
         result.save(output_path)
         write_json(
             output_path.with_suffix(".routing.json"), {"policy": policy, "seed": seed, "tiles": traces}
         )
-    finally:
-        write_json(output_path.with_suffix(".memory.json"), restorer.guard.report())
     return str(output_path.resolve())
