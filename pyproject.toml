@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "aoe-dit"
 version = "0.1.0"
 description = "Task-specialized frozen DiT experts with image-and-time conditioned parameter mixing"
+readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = ["torch==2.9.1", "numpy>=1.26,<3", "Pillow>=10.3", "safetensors>=0.5.3,<0.7"]
 

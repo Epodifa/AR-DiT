@@ -1,0 +1,43 @@
+{
+  "verified_at_utc": "2026-11-28T13:32:55.816481+00:00",
+  "platform": "Darwin",
+  "architecture": "arm64",
+  "python": "3.12.16",
+  "torch": "2.9.1",
+  "cuda_available": false,
+  "vram_32gb_measured": false,
+  "vram_80gb_measured": false,
+  "base_components_downloaded": false,
+  "base_download_blocker": "Hugging Face gated SD3.5 access/authentication required (HTTP 401)",
+  "real_restoration_quality_measured": false,
+  "cpu_contract_tests_passed": 20,
+  "wheel_smoke_passed": true,
+  "profiles": {
+    "32gb": {
+      "name": "32gb",
+      "budget_gb": 32,
+      "reserve_gb": 2,
+      "rank": 8,
+      "microbatch": 1,
+      "accumulation": 8,
+      "hr_size": 512,
+      "scale": 4,
+      "steps": 40,
+      "dtype": "bfloat16",
+      "checkpointing": true
+    },
+    "80gb": {
+      "name": "80gb",
+      "budget_gb": 80,
+      "reserve_gb": 4,
+      "rank": 32,
+      "microbatch": 2,
+      "accumulation": 4,
+      "hr_size": 512,
+      "scale": 4,
+      "steps": 40,
+      "dtype": "bfloat16",
+      "checkpointing": true
+    }
+  }
+}

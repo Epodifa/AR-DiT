@@ -1,0 +1,11 @@
+{
+  "source": "actual downloaded DiT4SR-q checkpoint",
+  "device": "cpu",
+  "cuda_measured": false,
+  "parameters": 2716814144,
+  "parameter_bytes": 5433628288,
+  "buffer_bytes": 452984832,
+  "rank8_parameters_each": 6586368,
+  "target_layers": 196,
+  "seconds": 12.280793125042692
+}
