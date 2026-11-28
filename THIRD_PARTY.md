@@ -32,6 +32,15 @@ run on CPU, and are not distributed in this source tree.
 
 # Method sources
 
+- [AirNet encoder](https://github.com/XLearning-SCU/2022-CVPR-AirNet/blob/bedea82f7f7a71f135bcc026fd02ea9f2feaa710/net/encoder.py)
+  and [DASR encoder](https://github.com/SYSU-SAIL/DASR/blob/51524af8021c94a502ee002e135867a1b75dc7d0/model/blindsr.py):
+  motivation for degradation representation capacity around 1.3M parameters.
+  The residual router is independently implemented; no source or weights from
+  these repositories are distributed. Their contrastive objectives are not used.
+- [Group Normalization](https://arxiv.org/abs/1803.08494) and
+  [PyTorch GroupNorm](https://docs.pytorch.org/docs/2.9/generated/torch.nn.GroupNorm.html):
+  per-sample normalization for the residual router with small training batches.
+
 - [Remix-DiT paper](https://arxiv.org/abs/2412.05628) and
   [official code](https://github.com/VainF/Remix-DiT): parameter mixing of basis DiTs
   with timestep-conditioned coefficients. The original jointly learns bases and

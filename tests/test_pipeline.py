@@ -45,7 +45,7 @@ def test_latent_cache_with_real_small_vae(tmp_path):
     assert batch["image"].shape == (1, 3, 16, 16)
 
 
-@pytest.mark.parametrize("stage", ["noise", "constant", "time", "input", "both"])
+@pytest.mark.parametrize("stage", ["noise", "constant", "time", "input", "both", "legacy-small"])
 def test_training_resume_matches_uninterrupted_optimizer_steps(tmp_path, monkeypatch, stage):
     torch.manual_seed(23)
     model = tiny_transformer()
@@ -87,13 +87,38 @@ def test_training_resume_matches_uninterrupted_optimizer_steps(tmp_path, monkeyp
         for task in bank.tasks:
             save_expert(bank, task, tmp_path / "bank" / task, {"steps": 1, "purpose": "test fixture"})
         fingerprint = bank_fingerprint(tmp_path / "bank")
-        options, filename = {"bank_dir": tmp_path / "bank", "mode": stage}, "router.safetensors"
+        options = {"bank_dir": tmp_path / "bank", "mode": "both" if stage == "legacy-small" else stage}
+        if stage == "legacy-small":
+            options["router_architecture"] = "small"
+        filename = "router.safetensors"
     initial = training.run_training(
         assets, cache, tmp_path / "initial", profile, steps=1, device="cpu", **options
     )
+    if stage == "legacy-small":
+        manifest_path = tmp_path / initial / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["format"] = "aoe-dit-router-v1"
+        del manifest["router"]["architecture"]
+        write_json(manifest_path, manifest)
+        # An omitted CLI architecture must follow the checkpoint, not the new default.
+        del options["router_architecture"]
+        with pytest.raises(ValueError, match="architecture"):
+            training.run_training(
+                assets,
+                cache,
+                tmp_path / "mismatch",
+                profile,
+                steps=3,
+                device="cpu",
+                resume=initial,
+                router_architecture="residual",
+                **options,
+            )
     resumed = training.run_training(
         assets, cache, tmp_path / "resumed", profile, steps=3, device="cpu", resume=initial, **options
     )
+    if stage == "legacy-small":
+        options["router_architecture"] = "small"
     direct = training.run_training(
         assets, cache, tmp_path / "direct", profile, steps=3, device="cpu", **options
     )
@@ -167,12 +192,17 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, 
     assert Image.open(tmp_path / "run/evaluation/both/000000-noise.png").size == (64, 64)
     memory = json.loads((tmp_path / "run/preflight.json").read_text())
     assert memory["status"] == "cpu_only_not_vram_verified"
+    assert memory["router"]["architecture"] == "residual"
+    assert memory["router_parameters"] == 1326979
     for task in ("noise", "blur", "jpeg"):
         assert (tmp_path / "run/bank" / task / "manifest.json").is_file()
     for mode in ("constant", "time", "input", "both"):
         report = json.loads((tmp_path / "run/routers" / mode / "memory.json").read_text())
         assert report["profile"] == profile.to_dict()
         assert report["status"] == "cpu_only_not_vram_verified"
+        run = json.loads((tmp_path / "run/routers" / mode / "run.json").read_text())
+        assert run["router"]["architecture"] == "residual"
+        assert run["router"]["mode"] == mode
 
     # Run a real multi-tile rectangular image through the trained bank and router.
     source = tmp_path / "rectangular.png"

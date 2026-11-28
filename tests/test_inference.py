@@ -16,7 +16,7 @@ def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
             for adapter in layer.adapters:
                 adapter.b.normal_(std=0.01)
     router = Router().eval()
-    observed_time, forwards = [], []
+    observed_time, forwards, encodings = [], [], []
     coefficients = router.coefficients
 
     def record_time(features, timestep):
@@ -25,6 +25,7 @@ def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
 
     monkeypatch.setattr(router, "coefficients", record_time)
     handle = model.register_forward_hook(lambda *args: forwards.append(True))
+    encoder_handle = router.encoder.register_forward_hook(lambda *args: encodings.append(True))
     kwargs = {
         "model": model,
         "scheduler": FlowMatchEulerDiscreteScheduler(shift=3),
@@ -40,7 +41,9 @@ def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
     }
     first, trace = denoise(**kwargs)
     handle.remove()
+    encoder_handle.remove()
     assert len(forwards) == kwargs["steps"]
+    assert len(encodings) == 1
     expected_time = torch.tensor([row["t"] for row in trace]) / kwargs["scheduler"].config.num_train_timesteps
     torch.testing.assert_close(torch.cat(observed_time), expected_time)
     again, _ = denoise(**kwargs)

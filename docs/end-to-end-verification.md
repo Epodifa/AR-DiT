@@ -1,5 +1,9 @@
 # End-to-end verification — 2026-11-29
 
+This historical audit used the original 62,627-parameter small router. The later
+[1.33M residual router update](router-architecture.md) has separate verification
+records listed in [verification/README.md](../verification/README.md).
+
 The audit found and fixed failures in CUDA setup and memory reporting. The expanded
 CPU suite passes **49 tests**. Both experiment profiles complete the full software
 workflow with small instances of the actual DiT4SR and VAE architectures. Physical

@@ -10,13 +10,13 @@ from .backend import tiny_transformer
 from .checkpoints import bank_fingerprint, load_bank, load_router, save_expert, save_router, write_json
 from .inference import denoise
 from .mixing import ExpertBank
-from .router import Router
+from .router import DEFAULT_ARCHITECTURE, Router
 from .training import train_update
 
 SMOKE_BACKBONE = "aoe-smoke/random-tiny-dit4sr-v1"
 
 
-def smoke(output):
+def smoke(output, router_architecture=DEFAULT_ARCHITECTURE):
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a new smoke output directory")
@@ -55,7 +55,7 @@ def smoke(output):
         )
     load_bank(bank, output / "bank", backbone=SMOKE_BACKBONE)
     before = {key: value.detach().clone() for key, value in model.named_parameters()}
-    router = Router()
+    router = Router(architecture=router_architecture)
     optimizer = torch.optim.AdamW(router.parameters(), lr=1e-3, foreach=False)
     losses["router"] = train_update(
         model, bank, router, optimizer, [batch, batch], scheduler, text, pooled, "cpu", torch.float32, seed=9
@@ -91,6 +91,8 @@ def smoke(output):
         "backbone": SMOKE_BACKBONE,
         "cuda_measured": False,
         "expert_bank_frozen": frozen,
+        "router": router.specification(),
+        "router_parameters": sum(p.numel() for p in router.parameters()),
         "losses": losses,
         "output_latent_shape": list(latent.shape),
         "routing": trace,

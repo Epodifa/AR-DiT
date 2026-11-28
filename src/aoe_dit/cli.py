@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .config import PROFILES, get_profile
 from .mixing import TASKS
-from .router import MODES
+from .router import ARCHITECTURES, DEFAULT_ARCHITECTURE, MODES
 
 
 def parser():
@@ -23,6 +23,17 @@ def parser():
     verify.add_argument("--assets", default="assets")
     smoke = sub.add_parser("smoke", help="Run CPU contracts on a small real DiT4SR architecture")
     smoke.add_argument("--output", default="runs/smoke")
+
+    def router_option(command, default=DEFAULT_ARCHITECTURE):
+        command.add_argument(
+            "--router-architecture",
+            choices=ARCHITECTURES,
+            default=default,
+            help="residual: 1.33M parameters in both mode; small: legacy 63K baseline. "
+            "New training defaults to residual; resume follows the saved architecture when omitted.",
+        )
+
+    router_option(smoke)
 
     def common(name, help_text):
         command = sub.add_parser(name, help=help_text)
@@ -49,6 +60,7 @@ def parser():
     check = common("preflight", "Measure full-size CUDA forward/backward/Adam updates for both stages")
     check.add_argument("--bank")
     check.add_argument("--updates", type=int, default=3)
+    router_option(check)
     for name in ("train-expert", "train-router"):
         train = common(name, "Train a task LoRA" if name == "train-expert" else "Train a frozen-bank router")
         train.add_argument("--cache", required=True)
@@ -63,6 +75,7 @@ def parser():
         else:
             train.add_argument("--bank", required=True)
             train.add_argument("--mode", choices=MODES, default="both")
+            router_option(train, default=None)
     infer = common("infer", "Restore one image using bounded square tiles")
     infer.add_argument("--input", required=True)
     infer.add_argument("--bank", required=True)
@@ -92,6 +105,7 @@ def parser():
     run.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
     run.add_argument("--import-bank", help="Optional already-trained compatible bank with manifests")
     run.add_argument("--lpips", action="store_true")
+    router_option(run)
     return root
 
 
@@ -109,7 +123,7 @@ def dispatch(args):
     if args.command == "smoke":
         from .smoke import smoke
 
-        return smoke(args.output)
+        return smoke(args.output, router_architecture=args.router_architecture)
     profile = get_profile(
         args.profile,
         rank=args.rank,
@@ -134,7 +148,16 @@ def dispatch(args):
     if args.command == "preflight":
         from .preflight import preflight
 
-        return preflight(args.assets, args.output, profile, args.bank, args.updates, args.device, args.seed)
+        return preflight(
+            args.assets,
+            args.output,
+            profile,
+            args.bank,
+            args.updates,
+            args.device,
+            args.seed,
+            router_architecture=args.router_architecture,
+        )
     if args.command.startswith("train-"):
         from .training import run_training
 
@@ -154,6 +177,7 @@ def dispatch(args):
             resume=args.resume,
             device=args.device,
             text_path=args.text,
+            router_architecture=getattr(args, "router_architecture", None),
         )
     if args.command == "infer":
         from .inference import restore_file
@@ -204,6 +228,7 @@ def dispatch(args):
             args.device,
             args.lpips,
             imported_bank=args.import_bank,
+            router_architecture=args.router_architecture,
         )
     raise ValueError(f"Unknown command: {args.command}")
 

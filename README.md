@@ -13,6 +13,8 @@ W_\ell(y,t)=W_\ell^{SR}+\sum_{k\in\{noise,blur,jpeg\}}\alpha_k(y,t)s_kB_{\ell,k}
 
 Each linear layer computes `W0(x) + Σ α[k] B[k](A[k](x))`, giving the exact sum of LoRA deltas without averaging `A` and `B` independently. Coefficients can differ between images; all DiT blocks share the coefficients for a given image and timestep. The input CNN reads LR RGB and high-frequency residuals without requiring ground-truth degradation labels.
 
+The default **residual router has 1,326,979 trainable parameters** in `both` mode. Its image encoder uses three residual stages (64/128/256 channels) with GroupNorm, followed by a timestep-conditioned mixing head. The image is encoded once per inference tile; only the head runs at each denoising step. Both memory profiles use this router. The original 62,627-parameter router remains available with `--router-architecture small`. See [router architecture and compatibility](docs/router-architecture.md).
+
 ## Two VRAM profiles
 
 | Setting | `32gb` | `80gb` |
@@ -23,6 +25,7 @@ Each linear layer computes `W0(x) + Σ α[k] B[k](A[k](x))`, giving the exact su
 | LoRA rank per expert | 8 | 32 |
 | Trainable parameters per expert | 6,586,368 | 26,345,472 |
 | Combined FP32 weights of three experts | About 79 MB | About 316 MB |
+| Default input-and-timestep router parameters | 1,326,979 | Same |
 | Square HR crop/tile | 512×512 | 512×512 |
 | Training microbatch | 1 | 2 |
 | Gradient accumulation | 8 | 4 |
@@ -48,7 +51,7 @@ CUDA setup resolves the current device index, requires native BF16 support, and 
 
 Verification records are in `verification/`. See [THIRD_PARTY.md](THIRD_PARTY.md) for source provenance and licenses. **The DiT4SR source is subject to noncommercial research terms.**
 
-The [2026-11-29 end-to-end audit](docs/end-to-end-verification.md) documents the fixes and 49 passing tests for freezing, image/timestep routing, resume, both profile workflows, and CUDA API boundaries. Hardware boundary simulations are not physical VRAM measurements.
+The [2026-11-29 end-to-end audit](docs/end-to-end-verification.md) documents the earlier 49-test audit. The expanded verification for the residual router is recorded in [verification/README.md](verification/README.md). Hardware boundary simulations are not physical VRAM measurements.
 
 ## Installation
 
@@ -112,6 +115,8 @@ aoe-dit preflight --profile 80gb --assets assets --output runs/preflight-80gb.js
 
 Preflight loads the full-size DiT and performs three optimizer updates per training stage by default. Each update uses the profile's accumulation setting, including memory measurements after Adam state has been allocated. Synthetic expert deltas used to probe router training are **used only for the check and never exported as expert checkpoints**. To check an already trained bank, add `--bank runs/32gb/bank`.
 
+Preflight measures the default 1.33M residual router and records its architecture and exact parameter count. Use the same `--router-architecture` for preflight and training; `experiment` propagates it automatically.
+
 On OOM, inspect the output JSON, adjust settings such as `--microbatch 1 --accumulation 8`, and save a new report. If you reduce the HR size, rebuild the latent cache with the same `--hr-size`. The code does not silently change resolution or scale.
 
 ## Running both experiments
@@ -138,6 +143,13 @@ bash scripts/run_32gb.sh data/train-cache data/eval runs/quick-32gb \
 
 To compare both profiles at the same LoRA rank, add `--rank 8` to the 80GB experiment. The default rank-8 versus rank-32 setup compares capacity under different memory budgets. Assess the effect of routing through **comparisons using the same frozen bank within each profile**.
 
+Both launchers default to `--router-architecture residual`. To compare against the original router while reusing the same trained experts, use a separate output directory:
+
+```bash
+bash scripts/run_32gb.sh data/train-cache data/eval runs/32gb-small \
+  --router-architecture small --import-bank runs/32gb/bank
+```
+
 ## Individual training, resuming, and external banks
 
 ```bash
@@ -152,6 +164,8 @@ aoe-dit train-expert --task noise --profile 32gb --assets assets \
 aoe-dit train-router --profile 32gb --assets assets --cache data/train-cache \
   --bank runs/32gb/bank --mode both --steps 1000 --output runs/router-both
 ```
+
+New training uses the residual router unless `--router-architecture small` is specified. On `--resume`, an omitted architecture follows the saved checkpoint; an explicit conflicting architecture is rejected. Existing v1 small-router checkpoints load unchanged. Start a new router training run to use the larger architecture with an existing expert bank; resuming does not expand old weights. Inference detects either architecture from its checkpoint.
 
 The default loss is flow velocity MSE with uniformly sampled training timesteps.
 For `z_t=(1-sigma)z_hr+sigma*noise`, the target is `noise-z_hr`.

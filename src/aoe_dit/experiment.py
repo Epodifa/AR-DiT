@@ -12,6 +12,7 @@ from .data import assert_disjoint
 from .evaluation import evaluate
 from .mixing import TASKS
 from .preflight import preflight
+from .router import DEFAULT_ARCHITECTURE
 from .training import run_training
 
 
@@ -34,6 +35,7 @@ def experiment(
     device="cuda",
     with_lpips=False,
     imported_bank=None,
+    router_architecture=DEFAULT_ARCHITECTURE,
 ):
     output = Path(output)
     if output.exists() and any(output.iterdir()):
@@ -50,9 +52,17 @@ def experiment(
             "expert_steps": expert_steps,
             "router_steps": router_steps,
             "modes": list(modes),
+            "router_architecture": router_architecture,
         },
     )
-    preflight(assets, output / "preflight.json", profile, bank_dir=imported_bank, device=device)
+    preflight(
+        assets,
+        output / "preflight.json",
+        profile,
+        bank_dir=imported_bank,
+        device=device,
+        router_architecture=router_architecture,
+    )
     release_device()
     bank = output / "bank"
     if imported_bank:
@@ -82,6 +92,7 @@ def experiment(
             steps=router_steps,
             bank_dir=bank,
             mode=mode,
+            router_architecture=router_architecture,
             seed=seed,
             device=device,
         )
@@ -121,6 +132,12 @@ def experiment(
         release_device()
     write_json(
         output / "comparison.json",
-        {"profile": profile.to_dict(), "seed": seed, "results": reports, "status": "complete"},
+        {
+            "profile": profile.to_dict(),
+            "seed": seed,
+            "router_architecture": router_architecture,
+            "results": reports,
+            "status": "complete",
+        },
     )
     return reports

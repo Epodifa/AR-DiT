@@ -23,7 +23,7 @@ from .config import BACKBONE_ID
 from .data import LatentCache
 from .memory import autocast_context, memory_run
 from .mixing import ExpertBank
-from .router import Router
+from .router import DEFAULT_ARCHITECTURE, Router
 
 
 def sample_flow(clean, scheduler, generator):
@@ -110,6 +110,7 @@ def run_training(
     resume=None,
     device="cuda",
     text_path=None,
+    router_architecture=None,
 ):
     if steps < 1 or save_every < 1:
         raise ValueError("steps and save_every must be positive")
@@ -146,9 +147,11 @@ def run_training(
                 router, previous = load_router(resume, fingerprint)
                 if router.mode != mode:
                     raise ValueError("Resume router mode differs from --mode")
+                if router_architecture is not None and router.architecture != router_architecture:
+                    raise ValueError("Resume router architecture differs from --router-architecture")
                 start_step = previous["training"]["steps"]
             else:
-                router = Router(mode=mode)
+                router = Router(mode=mode, architecture=router_architecture or DEFAULT_ARCHITECTURE)
             router = router.to(device).train()
             parameters = list(router.parameters())
         learning_rate = learning_rate or (1e-4 if task else 3e-4)
@@ -187,6 +190,7 @@ def run_training(
                 "steps": steps,
                 "task": task,
                 "mode": mode,
+                "router": router.specification() if router is not None else None,
                 "trainable_parameters": sum(p.numel() for p in parameters),
             },
         )

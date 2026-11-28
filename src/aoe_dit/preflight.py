@@ -10,11 +10,20 @@ from .backend import load_scheduler, load_transformer
 from .checkpoints import load_bank, write_json
 from .memory import MemoryGuard
 from .mixing import ExpertBank
-from .router import Router
+from .router import DEFAULT_ARCHITECTURE, Router
 from .training import train_update
 
 
-def preflight(assets, output, profile, bank_dir=None, updates=3, device="cuda", seed=11):
+def preflight(
+    assets,
+    output,
+    profile,
+    bank_dir=None,
+    updates=3,
+    device="cuda",
+    seed=11,
+    router_architecture=DEFAULT_ARCHITECTURE,
+):
     if updates < 2:
         raise ValueError("Use at least two optimizer updates to include persistent Adam state")
     output = Path(output)
@@ -26,6 +35,7 @@ def preflight(assets, output, profile, bank_dir=None, updates=3, device="cuda", 
         "probe_data": "synthetic tensors with real production shapes",
         "synthetic_probe_experts": bank_dir is None,
         "updates_per_stage": updates,
+        "router_architecture": router_architecture,
     }
     try:
         guard = MemoryGuard(profile, device)
@@ -83,7 +93,9 @@ def preflight(assets, output, profile, bank_dir=None, updates=3, device="cuda", 
                 for layer in bank.layers.values():
                     for adapter in layer.adapters:
                         adapter.b.normal_(std=0.001)
-        router = Router().to(device)
+        router = Router(architecture=router_architecture).to(device)
+        report["router"] = router.specification()
+        report["router_parameters"] = sum(p.numel() for p in router.parameters())
         optimizer = torch.optim.AdamW(router.parameters(), lr=3e-4, foreach=False)
         for update in range(updates):
             train_update(
@@ -101,7 +113,6 @@ def preflight(assets, output, profile, bank_dir=None, updates=3, device="cuda", 
                 guard=guard,
             )
         report["status"] = "passed" if guard.device.type == "cuda" else "cpu_only_not_vram_verified"
-        report["router_parameters"] = sum(p.numel() for p in router.parameters())
     except Exception as error:
         report.update({"status": "failed", "error": f"{type(error).__name__}: {error}"})
         raise
