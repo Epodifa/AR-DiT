@@ -1,5 +1,13 @@
 # AoE-DiT
 
+**Frozen task experts for super-resolution:** The [DiT4SR experiment package](experiments/dit4sr-sr/README.md)
+adds noise, blur and JPEG LoRA specialists, image-and-timestep parameter mixing,
+and separate 32 GB / 80 GB experiment profiles. It includes training, checkpoint
+resume, tiled inference, router ablations and CUDA memory preflight. Run its
+commands from `experiments/dit4sr-sr`; it has its own Python environment and does
+not share the root-level `aoe_dit.py` import path. GPU memory and real restoration
+quality still require validation on the target hardware and data.
+
 **AoE** stands for **Addition of experts**. AoE-DiT is a DiT with shared basis weights mixed by diffusion time,
 image content, and spatial region.
 

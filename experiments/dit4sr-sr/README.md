@@ -46,6 +46,8 @@ VAE와 텍스트 인코더를 training GPU에 상주시켜 두지 않습니다. 
 
 ## 설치
 
+이 GitHub 저장소에서는 먼저 `cd experiments/dit4sr-sr`로 이동한 뒤 아래 명령을 실행하세요. 루트의 기존 `aoe_dit.py`와 별도 환경을 사용합니다.
+
 Python 3.11/3.12, BF16을 지원하는 NVIDIA CUDA GPU를 대상으로 합니다. Linux CUDA 설치 예시는 다음과 같습니다. GPU 드라이버에 맞는 wheel은 [PyTorch 공식 설치표](https://pytorch.org/get-started/previous-versions/)를 따르세요.
 
 ```bash
@@ -76,7 +78,7 @@ aoe-dit fetch --component base --assets assets
 aoe-dit verify-assets --assets assets
 ```
 
-이미 이 작업 폴더에는 public DiT 가중치가 다운로드되어 있으므로 첫 명령은 캐시를 재사용합니다. 계정 토큰을 코드, 명령 인수, Git에 넣지 않습니다. 다운로드 revision과 SHA256은 `assets/*_provenance.json`에 남습니다. `assets/`와 학습 결과는 Git에서 제외됩니다.
+개발 호스트에서는 public DiT 가중치를 다운로드해 검증했으며, GitHub 저장소에는 가중치를 포함하지 않습니다. 새 clone에서는 위 명령으로 내려받고, 기존 로컬 다운로드가 있으면 캐시를 재사용합니다. 계정 토큰을 코드, 명령 인수, Git에 넣지 않습니다. 다운로드 revision과 SHA256은 `assets/*_provenance.json`에 남습니다. `assets/`와 학습 결과는 Git에서 제외됩니다.
 
 ## 데이터 준비
 
