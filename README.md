@@ -36,6 +36,8 @@ HR/LR VAE latents are cached in advance, keeping the VAE off the training GPU. P
 
 `MemoryGuard` sets a PyTorch allocator limit in **decimal GB**, accounting for existing GPU usage. It records peak allocated/reserved memory during actual forward, backward, and Adam steps, plus samples of total GPU usage at each stage. It cannot enforce a limit on transient allocations outside PyTorch, so the profiles combine headroom with measurement. Budget overruns and OOMs are reported as failures.
 
+CUDA setup resolves the current device index, requires native BF16 support, and rejects existing reservations above the allocator allowance. Cache preparation, training, inference, and evaluation retain failure reports even when setup or model loading fails. Optional GPU cache preparation uses the same guard.
+
 ## Verification status
 
 - Two official DiT4SR source files and the **6,588,529,984-byte DiT4SR-q checkpoint** were imported. BF16 CPU loading and adapter installation on 196 target layers were verified.
@@ -45,6 +47,8 @@ HR/LR VAE latents are cached in advance, keeping the VAE off the training GPU. P
 - The SD3.5 VAE and scheduler download remains incomplete because it requires access approval and authentication for the user's Hugging Face account. After approval, continue with `fetch --component base` below.
 
 Verification records are in `verification/`. See [THIRD_PARTY.md](THIRD_PARTY.md) for source provenance and licenses. **The DiT4SR source is subject to noncommercial research terms.**
+
+The [2026-11-29 end-to-end audit](docs/end-to-end-verification.md) documents the fixes and 49 passing tests for freezing, image/timestep routing, resume, both profile workflows, and CUDA API boundaries. Hardware boundary simulations are not physical VRAM measurements.
 
 ## Installation
 

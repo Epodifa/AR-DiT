@@ -5,7 +5,7 @@ observed checks, not expected GPU results.
 
 | Check | Observed result |
 | --- | --- |
-| CPU tests | **20 passed** |
+| CPU tests, 2026-11-29 | **49 passed** |
 | Ruff check and formatting | Passed |
 | Both shell launchers, `bash -n` | Passed |
 | CLI command inventory and profiles | Passed |
@@ -22,10 +22,15 @@ CPU tests cover exact full-weight/LoRA mixing equivalence, per-image coefficient
 frozen expert invariants, router gradients, checkpoint recomputation contexts,
 image/time ablations, checkpoint compatibility and integrity, deterministic task
 degradations, rectangular/small-image tile coverage, flow targets, decimal-memory
-budget arithmetic, optimizer resume equality, actual small VAE caching, and an
-end-to-end nine-policy experiment with small instances of the real DiT/VAE
-architectures. These small architectures have random weights and demonstrate
+budget arithmetic and CUDA API boundaries, expert and all-router optimizer resume
+equality, actual small VAE caching, and end-to-end nine-policy experiments under
+both profiles' rank/batch/accumulation settings with small instances of the real
+DiT/VAE architectures. These small architectures have random weights and demonstrate
 software contracts only; their images/metrics are not restoration benchmarks.
+
+The [2026-11-29 audit](../docs/end-to-end-verification.md) details the CUDA setup,
+budget enforcement, and early failure reporting fixes. CPU BF16 autocast checks
+verify mixed-dtype gradients; simulated CUDA calls do not measure physical VRAM.
 
 Evidence:
 

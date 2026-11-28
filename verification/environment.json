@@ -1,5 +1,5 @@
 {
-  "verified_at_utc": "2026-11-28T13:32:55.816481+00:00",
+  "verified_at_utc": "2026-11-28T17:19:15.696873+00:00",
   "platform": "Darwin",
   "architecture": "arm64",
   "python": "3.12.16",
@@ -10,7 +10,7 @@
   "base_components_downloaded": false,
   "base_download_blocker": "Hugging Face gated SD3.5 access/authentication required (HTTP 401)",
   "real_restoration_quality_measured": false,
-  "cpu_contract_tests_passed": 20,
+  "cpu_contract_tests_passed": 49,
   "wheel_smoke_passed": true,
   "profiles": {
     "32gb": {
@@ -39,5 +39,7 @@
       "dtype": "bfloat16",
       "checkpointing": true
     }
-  }
+  },
+  "cuda_boundary_tests_simulated": true,
+  "bf16_cpu_backward_verified": true
 }

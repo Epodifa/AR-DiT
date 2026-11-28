@@ -1,0 +1,125 @@
+{
+  "verified_at_utc": "2026-11-28T17:19:15.696873+00:00",
+  "environment": {
+    "python": "3.12.16",
+    "torch": "2.9.1",
+    "platform": "darwin",
+    "architecture": "arm64"
+  },
+  "tests": {
+    "tests": 49,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "seconds": 19.532
+  },
+  "lint": "passed",
+  "format": "passed",
+  "shell_syntax": "passed",
+  "wheel_and_sdist": "built and inspected",
+  "installed_wheel_smoke": {
+    "status": "passed",
+    "purpose": "CPU contract validation only; not pretrained SR quality",
+    "backbone": "aoe-smoke/random-tiny-dit4sr-v1",
+    "cuda_measured": false,
+    "expert_bank_frozen": true,
+    "losses": {
+      "noise": 2.2529172897338867,
+      "blur": 2.2529172897338867,
+      "jpeg": 2.2529172897338867,
+      "router": 2.381510019302368
+    },
+    "output_latent_shape": [
+      1,
+      16,
+      8,
+      8
+    ],
+    "routing": [
+      {
+        "t": 1000.0,
+        "alpha": [
+          [
+            0.37564703822135925,
+            0.3401377201080322,
+            0.28421521186828613
+          ]
+        ]
+      },
+      {
+        "t": 751.12109375,
+        "alpha": [
+          [
+            0.36439546942710876,
+            0.3400977849960327,
+            0.2955067455768585
+          ]
+        ]
+      },
+      {
+        "t": 8.928571701049805,
+        "alpha": [
+          [
+            0.38590705394744873,
+            0.32565838098526,
+            0.28843459486961365
+          ]
+        ]
+      }
+    ],
+    "seconds": 1.1085474169813097
+  },
+  "profiles": [
+    {
+      "name": "32gb",
+      "budget_gb": 32,
+      "reserve_gb": 2,
+      "rank": 8,
+      "microbatch": 1,
+      "accumulation": 8,
+      "hr_size": 512,
+      "scale": 4,
+      "steps": 40,
+      "dtype": "bfloat16",
+      "checkpointing": true
+    },
+    {
+      "name": "80gb",
+      "budget_gb": 80,
+      "reserve_gb": 4,
+      "rank": 32,
+      "microbatch": 2,
+      "accumulation": 4,
+      "hr_size": 512,
+      "scale": 4,
+      "steps": 40,
+      "dtype": "bfloat16",
+      "checkpointing": true
+    }
+  ],
+  "end_to_end_scope": "Both production rank/microbatch/accumulation profiles with small actual DiT4SR/VAE architectures, HR 64, 2 sampling steps, synthetic test images; nine policies and rectangular tiled inference",
+  "frozen_bank_checks": "Exact weights, no gradients, and separate nonzero CNN/head gradients; all 3 tasks and both profiles",
+  "resume_checks": "Exact weights and Adam state for one expert and all four router modes",
+  "cuda_boundary_tests": {
+    "count": 9,
+    "hardware_calls": "simulated; real PyTorch device-index argument validation retained"
+  },
+  "initialization_failure_tests": {
+    "count": 8,
+    "operations": [
+      "prepare",
+      "train",
+      "infer",
+      "evaluate"
+    ],
+    "failures": [
+      "CUDA unavailable",
+      "simulated load OOM"
+    ]
+  },
+  "cuda_available": false,
+  "vram_32gb_measured": false,
+  "vram_80gb_measured": false,
+  "real_restoration_quality_measured": false,
+  "base_components_downloaded": false
+}
