@@ -1,6 +1,7 @@
 import copy
 import json
 
+import pytest
 import torch
 from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler
 from PIL import Image
@@ -8,9 +9,10 @@ from safetensors.torch import load_file, save_file
 
 from aoe_dit import training
 from aoe_dit.backend import tiny_transformer
-from aoe_dit.checkpoints import write_json
+from aoe_dit.checkpoints import bank_fingerprint, save_expert, write_json
 from aoe_dit.config import BASE_REPO, BASE_REVISION, get_profile
 from aoe_dit.data import LatentCache, prepare_cache
+from aoe_dit.mixing import ExpertBank
 
 
 def test_latent_cache_with_real_small_vae(tmp_path):
@@ -43,7 +45,8 @@ def test_latent_cache_with_real_small_vae(tmp_path):
     assert batch["image"].shape == (1, 3, 16, 16)
 
 
-def test_training_resume_matches_uninterrupted_optimizer_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["noise", "constant", "time", "input", "both"])
+def test_training_resume_matches_uninterrupted_optimizer_steps(tmp_path, monkeypatch, stage):
     torch.manual_seed(23)
     model = tiny_transformer()
     text, pooled = torch.randn(1, 5, 32), torch.randn(1, 16)
@@ -73,23 +76,44 @@ def test_training_resume_matches_uninterrupted_optimizer_steps(tmp_path, monkeyp
     monkeypatch.setattr(training, "load_scheduler", lambda *args: FlowMatchEulerDiscreteScheduler(shift=3))
     monkeypatch.setattr(training, "load_text", lambda *args: (text, pooled))
     profile = get_profile("32gb", rank=2, hr_size=64, accumulation=2)
+    if stage == "noise":
+        options, filename = {"task": "noise"}, "adapter.safetensors"
+    else:
+        bank = ExpertBank(copy.deepcopy(model), rank=2)
+        with torch.no_grad():
+            for layer in bank.layers.values():
+                for adapter in layer.adapters:
+                    adapter.b.normal_(std=0.01)
+        for task in bank.tasks:
+            save_expert(bank, task, tmp_path / "bank" / task, {"steps": 1, "purpose": "test fixture"})
+        fingerprint = bank_fingerprint(tmp_path / "bank")
+        options, filename = {"bank_dir": tmp_path / "bank", "mode": stage}, "router.safetensors"
     initial = training.run_training(
-        assets, cache, tmp_path / "initial", profile, steps=1, task="noise", device="cpu"
+        assets, cache, tmp_path / "initial", profile, steps=1, device="cpu", **options
     )
     resumed = training.run_training(
-        assets, cache, tmp_path / "resumed", profile, steps=3, task="noise", device="cpu", resume=initial
+        assets, cache, tmp_path / "resumed", profile, steps=3, device="cpu", resume=initial, **options
     )
     direct = training.run_training(
-        assets, cache, tmp_path / "direct", profile, steps=3, task="noise", device="cpu"
+        assets, cache, tmp_path / "direct", profile, steps=3, device="cpu", **options
     )
-    resumed_weights = load_file(str(tmp_path / resumed / "adapter.safetensors"))
-    direct_weights = load_file(str(tmp_path / direct / "adapter.safetensors"))
+    resumed_weights = load_file(str(tmp_path / resumed / filename))
+    direct_weights = load_file(str(tmp_path / direct / filename))
     for key, value in direct_weights.items():
         torch.testing.assert_close(resumed_weights[key], value, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.load(tmp_path / resumed / "optimizer.pt", weights_only=True),
+        torch.load(tmp_path / direct / "optimizer.pt", weights_only=True),
+        rtol=0,
+        atol=0,
+    )
+    if stage != "noise":
+        assert bank_fingerprint(tmp_path / "bank") == fingerprint
     assert json.loads((tmp_path / "resumed" / "memory.json").read_text())["cuda_measured"] is False
 
 
-def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile_name", ["32gb", "80gb"])
+def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, profile_name):
     import aoe_dit.preflight as preflight_module
     from aoe_dit import inference
     from aoe_dit.evaluation import make_eval_set
@@ -124,7 +148,8 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch):
     for split, color in (("train", (70, 150, 210)), ("validation", (200, 110, 20))):
         (tmp_path / split).mkdir()
         Image.new("RGB", (80, 80), color).save(tmp_path / split / "source.png")
-    profile = get_profile("32gb", hr_size=64, rank=2, accumulation=1, steps=2)
+    # Preserve production rank, microbatch and accumulation; shrink only spatial/model size and steps.
+    profile = get_profile(profile_name, hr_size=64, steps=2)
     prepare_cache(tmp_path / "train", tmp_path / "cache", assets, profile, vae=vae)
     make_eval_set(tmp_path / "validation", tmp_path / "eval", profile)
     result = experiment(
@@ -144,3 +169,25 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch):
     assert memory["status"] == "cpu_only_not_vram_verified"
     for task in ("noise", "blur", "jpeg"):
         assert (tmp_path / "run/bank" / task / "manifest.json").is_file()
+    for mode in ("constant", "time", "input", "both"):
+        report = json.loads((tmp_path / "run/routers" / mode / "memory.json").read_text())
+        assert report["profile"] == profile.to_dict()
+        assert report["status"] == "cpu_only_not_vram_verified"
+
+    # Run a real multi-tile rectangular image through the trained bank and router.
+    source = tmp_path / "rectangular.png"
+    Image.fromarray((torch.rand(17, 37, 3) * 255).byte().numpy()).save(source)
+    restored = tmp_path / "restored.png"
+    inference.restore_file(
+        assets,
+        tmp_path / "run/bank",
+        tmp_path / "run/routers/both/checkpoint-0000001",
+        profile,
+        source,
+        restored,
+        device="cpu",
+    )
+    assert Image.open(restored).size == (37 * 4, 17 * 4)
+    traces = json.loads(restored.with_suffix(".routing.json").read_text())["tiles"]
+    assert len(traces) > 1
+    assert all(len(tile["steps"]) == 2 for tile in traces)

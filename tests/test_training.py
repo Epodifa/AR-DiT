@@ -3,6 +3,7 @@ import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 
 from aoe_dit.backend import tiny_transformer
+from aoe_dit.config import get_profile
 from aoe_dit.memory import allocator_budget
 from aoe_dit.mixing import ExpertBank
 from aoe_dit.router import Router
@@ -20,52 +21,65 @@ def test_flow_target_and_reconstruction_loss_agree_at_ground_truth():
     torch.testing.assert_close(time / 1000, sigma.flatten())
 
 
-def test_two_stage_training_updates_only_intended_parameters():
+@pytest.mark.parametrize("profile_name", ["32gb", "80gb"])
+@pytest.mark.parametrize("task", ["noise", "blur", "jpeg"])
+def test_two_stage_training_updates_only_intended_parameters(profile_name, task):
     torch.manual_seed(20)
+    profile = get_profile(profile_name)
     model = tiny_transformer()
-    bank = ExpertBank(model, rank=2)
+    bank = ExpertBank(model, rank=profile.rank)
     bank.enable_checkpointing()
     batch = {
-        "hr": torch.randn(1, 16, 8, 8),
-        "lr": torch.randn(1, 16, 8, 8),
-        "image": torch.rand(1, 3, 16, 16),
+        "hr": torch.randn(profile.microbatch, 16, 8, 8),
+        "lr": torch.randn(profile.microbatch, 16, 8, 8),
+        "image": torch.rand(profile.microbatch, 3, 16, 16),
     }
     text, pooled = torch.randn(1, 5, 32), torch.randn(1, 16)
     scheduler = FlowMatchEulerDiscreteScheduler()
-    optimizer = torch.optim.AdamW(bank.train_expert("noise"), lr=0.01)
-    before = {task: bank.expert_tensors(task) for task in bank.tasks}
-    # CPU tensors returned by export may share storage; clone for a real freeze assertion.
-    before = {task: {k: v.clone() for k, v in tensors.items()} for task, tensors in before.items()}
+    optimizer = torch.optim.AdamW(bank.train_expert(task), lr=0.01)
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
     loss = train_update(
         model,
         bank,
         None,
         optimizer,
-        [batch],
+        [batch] * profile.accumulation,
         scheduler,
         text,
         pooled,
         "cpu",
         torch.float32,
         seed=2,
-        task="noise",
+        task=task,
     )
     assert loss > 0
-    after = {task: bank.expert_tensors(task) for task in bank.tasks}
-    assert any(not torch.equal(before["noise"][k], v) for k, v in after["noise"].items())
-    for task in ("blur", "jpeg"):
-        assert all(torch.equal(before[task][k], v) for k, v in after[task].items())
+    changed = {name for name, p in model.named_parameters() if not torch.equal(before[name], p)}
+    assert changed
+    assert all(f".adapters.{bank.tasks.index(task)}." in name for name in changed)
     bank.freeze()
     router = Router()
     frozen = {name: p.clone() for name, p in model.named_parameters()}
     optimizer = torch.optim.AdamW(router.parameters(), lr=0.01)
     params = {name: p.clone() for name, p in router.named_parameters()}
     train_update(
-        model, bank, router, optimizer, [batch, batch], scheduler, text, pooled, "cpu", torch.float32, seed=4
+        model,
+        bank,
+        router,
+        optimizer,
+        [batch] * profile.accumulation,
+        scheduler,
+        text,
+        pooled,
+        "cpu",
+        torch.float32,
+        seed=4,
     )
     assert any(not torch.equal(params[n], p) for n, p in router.named_parameters())
     assert all(torch.equal(frozen[n], p) for n, p in model.named_parameters())
     assert all(p.grad is None for p in model.parameters())
+    assert all(not p.requires_grad for p in model.parameters())
+    for module in (router.encoder, router.head):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
 
 
 def test_budget_uses_decimal_gb_and_accounts_for_existing_gpu_usage():

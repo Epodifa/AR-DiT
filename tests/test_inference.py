@@ -7,7 +7,7 @@ from aoe_dit.mixing import ExpertBank
 from aoe_dit.router import Router
 
 
-def test_denoise_reproducible_with_image_and_time_routing():
+def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
     torch.manual_seed(1)
     model = tiny_transformer().eval()
     bank = ExpertBank(model, rank=2)
@@ -16,6 +16,15 @@ def test_denoise_reproducible_with_image_and_time_routing():
             for adapter in layer.adapters:
                 adapter.b.normal_(std=0.01)
     router = Router().eval()
+    observed_time, forwards = [], []
+    coefficients = router.coefficients
+
+    def record_time(features, timestep):
+        observed_time.append(timestep.detach().clone())
+        return coefficients(features, timestep)
+
+    monkeypatch.setattr(router, "coefficients", record_time)
+    handle = model.register_forward_hook(lambda *args: forwards.append(True))
     kwargs = {
         "model": model,
         "scheduler": FlowMatchEulerDiscreteScheduler(shift=3),
@@ -30,6 +39,10 @@ def test_denoise_reproducible_with_image_and_time_routing():
         "dtype": torch.float32,
     }
     first, trace = denoise(**kwargs)
+    handle.remove()
+    assert len(forwards) == kwargs["steps"]
+    expected_time = torch.tensor([row["t"] for row in trace]) / kwargs["scheduler"].config.num_train_timesteps
+    torch.testing.assert_close(torch.cat(observed_time), expected_time)
     again, _ = denoise(**kwargs)
     torch.testing.assert_close(first, again, atol=0, rtol=0)
     assert first.shape == (1, 16, 8, 8)
@@ -37,3 +50,6 @@ def test_denoise_reproducible_with_image_and_time_routing():
     assert trace[0]["alpha"] != trace[-1]["alpha"]
     uniform, _ = denoise(**kwargs, policy="uniform")
     assert not torch.equal(first, uniform)
+    changed_image, changed_trace = denoise(**{**kwargs, "image": 1 - kwargs["image"]})
+    assert changed_trace[0]["alpha"] != trace[0]["alpha"]
+    assert not torch.equal(first, changed_image)

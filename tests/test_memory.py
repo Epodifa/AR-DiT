@@ -113,9 +113,7 @@ def test_guard_requires_native_bf16_not_emulation(cuda_boundary):
 
 
 @pytest.mark.parametrize("profile_name,budget", [("32gb", 32_000_000_000), ("80gb", 80_000_000_000)])
-def test_guard_rejects_sampled_whole_device_overrun_and_retains_evidence(
-    cuda_boundary, profile_name, budget
-):
+def test_guard_rejects_sampled_whole_device_overrun_and_retains_evidence(cuda_boundary, profile_name, budget):
     guard = MemoryGuard(get_profile(profile_name), "cuda:0")
     cuda_boundary.free = cuda_boundary.total - budget - 1
 
