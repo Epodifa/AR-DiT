@@ -65,8 +65,10 @@ configurations and the legacy three-channel CFG behavior are retained.
 
 ## Compatibility
 
-The implementation is now `aoe_dit.py`, with `AoE_DiT`, `AoE_DiT_*`
+The implementation is `AoE-DiT.py`, with `AoE_DiT`, `AoE_DiT_*`
 factory functions, and `AoE_DiT_models` keys such as `AoE-DiT-B/2`.
+`aoe_dit.py` is a thin import adapter because Python import statements cannot
+contain hyphens; keep using `from aoe_dit import AoE_DiT`.
 The former `ar_dit` imports and `AR_DiT*` names remain available as
 compatibility aliases. This rename does not change model behavior or
 state-dictionary parameter names.
