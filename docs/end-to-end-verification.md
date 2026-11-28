@@ -5,6 +5,21 @@ CPU suite passes **49 tests**. Both experiment profiles complete the full softwa
 workflow with small instances of the actual DiT4SR and VAE architectures. Physical
 32GB/80GB peak usage and pretrained photo restoration quality remain unverified.
 
+## Full pretrained backbone check
+
+A separate CPU check loaded the actual DiT4SR-q checkpoint in BF16, attached
+rank-8 adapters to all 196 target layers, performed one expert optimizer update,
+then trained the router through the frozen DiT and ran three denoising steps.
+The complete DiT state hash was unchanged during router training, both CNN and
+head gradients were nonzero, and the final latent was finite.
+
+This check used synthetic 64-pixel-equivalent latents, a batch of one, public
+null-prompt embeddings, and probe-only expert deltas. Its scheduler was explicitly
+constructed for the diagnostic; the gated VAE and scheduler assets were not used.
+It verifies the full backbone's computation and gradient path, not photo quality,
+task specialization, or production-resolution memory. The probe experts were not
+exported. See [the recorded result](../verification/pretrained-contract.json).
+
 ## Expert freezing
 
 - Each of `noise`, `blur`, and `jpeg` is checked under both profiles' rank,

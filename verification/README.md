@@ -13,6 +13,7 @@ observed checks, not expected GPU results.
 | Installed-wheel `aoe-dit smoke` | Passed |
 | Actual DiT4SR-q download | 6,588,529,984-byte checkpoint present |
 | Actual checkpoint BF16 CPU load and LoRA insertion | Passed; 196 target linear layers |
+| Full pretrained BF16 CPU expert update, frozen-router backward, and denoising | Passed with synthetic small latents; frozen DiT state unchanged |
 | 32 GB / 80 GB CUDA runs | **Not run: no CUDA GPU on this host** |
 | SD3.5 VAE/scheduler fetch | **Blocked by gated repository HTTP 401** |
 | Real-image quality, convergence and latency | **Not measured** |
@@ -38,6 +39,8 @@ Evidence:
 - `downloaded-dit-provenance.json`: immutable upstream revision and local SHA256.
 - `smoke.json`: installed-package two-stage training/reload/sampling result.
 - `environment.json`: tested environment and explicit unverified GPU/quality fields.
+- `audit-2026-11-29.json`: 49-test audit, both profile workflows, and CUDA boundary scope.
+- `pretrained-contract.json`: full pretrained backbone CPU gradient/denoising probe; synthetic latents and experts, no quality or VRAM claim.
 
 Run `aoe-dit preflight` separately on each target GPU after obtaining the gated
 components. The experiment commands save actual memory reports and reject budget

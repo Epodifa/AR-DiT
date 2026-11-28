@@ -41,5 +41,6 @@
     }
   },
   "cuda_boundary_tests_simulated": true,
-  "bf16_cpu_backward_verified": true
+  "bf16_cpu_backward_verified": true,
+  "full_pretrained_bf16_cpu_contract_verified": true
 }
