@@ -1,6 +1,6 @@
-# AR-DiT
+# AoE-DiT
 
-AdaptiveRemix-DiT: a DiT with shared basis weights mixed by diffusion time,
+**AoE** stands for **Addition of experts**. AoE-DiT is a DiT with shared basis weights mixed by diffusion time,
 image content, and spatial region.
 
 ## Routing
@@ -31,9 +31,9 @@ have the compute cost of a single dense DiT.
 
 ```python
 import torch
-from ar_dit import AR_DiT
+from aoe_dit import AoE_DiT
 
-model = AR_DiT(
+model = AoE_DiT(
     input_size=8, patch_size=2, in_channels=4,
     hidden_size=32, depth=1, num_heads=4, num_classes=5,
     n_basis=4, n_experts=8,
@@ -64,6 +64,13 @@ Timesteps may be integral or fractional and must be finite in `[0, 1000)`.
 configurations and the legacy three-channel CFG behavior are retained.
 
 ## Compatibility
+
+The implementation is now `aoe_dit.py`, with `AoE_DiT`, `AoE_DiT_*`
+factory functions, and `AoE_DiT_models` keys such as `AoE-DiT-B/2`.
+The former `ar_dit` imports and `AR_DiT*` names remain available as
+compatibility aliases. This rename does not change model behavior or
+state-dictionary parameter names.
+
 
 - Module parameter names and shapes are preserved for an otherwise identical
   configuration. Existing AR-DiT state dictionaries can still load strictly,

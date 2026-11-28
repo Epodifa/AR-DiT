@@ -1,6 +1,6 @@
 import torch
 
-from ar_dit import EnhancedExpertRegularizer
+from aoe_dit import EnhancedExpertRegularizer
 
 
 def test_balancing_uses_probability_kl_and_minimum_usage_threshold():

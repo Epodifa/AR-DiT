@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ar_dit import AR_DiT, MixedLinear, OptimizedSpatialCoefficientGenerator
+from aoe_dit import AoE_DiT, MixedLinear, OptimizedSpatialCoefficientGenerator
 
 
 def tiny_model(**kwargs):
@@ -15,7 +15,7 @@ def tiny_model(**kwargs):
         use_expert_regularization=False,
     )
     settings.update(kwargs)
-    return AR_DiT(**settings)
+    return AoE_DiT(**settings)
 
 
 def activate_prediction_path(model):
