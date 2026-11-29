@@ -7,6 +7,7 @@ from aoe_dit.config import get_profile
 from aoe_dit.memory import allocator_budget
 from aoe_dit.mixing import ExpertBank
 from aoe_dit.router import Router
+from aoe_dit.tasks import PHOTO_TASKS
 from aoe_dit.training import flow_loss, sample_flow, train_update
 
 
@@ -22,12 +23,12 @@ def test_flow_target_and_reconstruction_loss_agree_at_ground_truth():
 
 
 @pytest.mark.parametrize("profile_name", ["32gb", "80gb"])
-@pytest.mark.parametrize("task", ["noise", "blur", "jpeg"])
+@pytest.mark.parametrize("task", PHOTO_TASKS)
 def test_two_stage_training_updates_only_intended_parameters(profile_name, task):
     torch.manual_seed(20)
     profile = get_profile(profile_name)
     model = tiny_transformer()
-    bank = ExpertBank(model, rank=profile.rank)
+    bank = ExpertBank(model, rank=profile.rank, tasks=PHOTO_TASKS)
     bank.enable_checkpointing()
     batch = {
         "hr": torch.randn(profile.microbatch, 16, 8, 8),
@@ -57,7 +58,7 @@ def test_two_stage_training_updates_only_intended_parameters(profile_name, task)
     assert changed
     assert all(f".adapters.{bank.tasks.index(task)}." in name for name in changed)
     bank.freeze()
-    router = Router()
+    router = Router(experts=len(bank.tasks))
     frozen = {name: p.clone() for name, p in model.named_parameters()}
     optimizer = torch.optim.AdamW(router.parameters(), lr=0.01)
     params = {name: p.clone() for name, p in router.named_parameters()}

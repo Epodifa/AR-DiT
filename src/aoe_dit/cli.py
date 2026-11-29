@@ -6,8 +6,8 @@ import sys
 from pathlib import Path
 
 from .config import PROFILES, get_profile
-from .mixing import TASKS
 from .router import ARCHITECTURES, DEFAULT_ARCHITECTURE, MODES
+from .tasks import AVAILABLE_TASKS, PHOTO_TASKS
 
 
 def parser():
@@ -35,6 +35,17 @@ def parser():
 
     router_option(smoke)
 
+    def tasks_option(command):
+        command.add_argument(
+            "--tasks",
+            nargs="+",
+            choices=AVAILABLE_TASKS,
+            help="Ordered expert tasks. New data/smoke default to all seven photo tasks; "
+            "training and inference follow dataset/bank metadata.",
+        )
+
+    tasks_option(smoke)
+
     def common(name, help_text):
         command = sub.add_parser(name, help=help_text)
         command.add_argument("--profile", choices=tuple(PROFILES), default="32gb")
@@ -54,13 +65,16 @@ def parser():
     prepare.set_defaults(device="cpu")
     prepare.add_argument("--images", required=True)
     prepare.add_argument("--variants", type=int, default=1)
+    tasks_option(prepare)
     validation = common("make-eval", "Make held-out LR/HR pairs for each task and mixed degradation")
     validation.add_argument("--images", required=True)
     validation.add_argument("--variants", type=int, default=1)
+    tasks_option(validation)
     check = common("preflight", "Measure full-size CUDA forward/backward/Adam updates for both stages")
     check.add_argument("--bank")
     check.add_argument("--updates", type=int, default=3)
     router_option(check)
+    tasks_option(check)
     for name in ("train-expert", "train-router"):
         train = common(name, "Train a task LoRA" if name == "train-expert" else "Train a frozen-bank router")
         train.add_argument("--cache", required=True)
@@ -70,8 +84,9 @@ def parser():
         train.add_argument("--resume")
         train.add_argument("--save-every", type=int, default=1000)
         train.add_argument("--text")
+        tasks_option(train)
         if name == "train-expert":
-            train.add_argument("--task", choices=TASKS, required=True)
+            train.add_argument("--task", choices=AVAILABLE_TASKS, required=True)
         else:
             train.add_argument("--bank", required=True)
             train.add_argument("--mode", choices=MODES, default="both")
@@ -83,7 +98,7 @@ def parser():
     infer.add_argument("--text")
     infer.add_argument("--overlap", type=int, help="HR pixel overlap; defaults to min(64, tile/4)")
     infer.add_argument(
-        "--policy", choices=("learned", "argmax", "uniform", "base", *TASKS), default="learned"
+        "--policy", choices=("learned", "argmax", "uniform", "base", *AVAILABLE_TASKS), default="learned"
     )
     evaluate = common("evaluate", "Report PSNR, SSIM, optional LPIPS and saved routing per task")
     evaluate.add_argument("--eval-set", required=True)
@@ -93,10 +108,10 @@ def parser():
     evaluate.add_argument("--lpips", action="store_true")
     evaluate.add_argument("--overlap", type=int, help="HR pixel overlap; defaults to min(64, tile/4)")
     evaluate.add_argument(
-        "--policy", choices=("learned", "argmax", "uniform", "base", *TASKS), default="learned"
+        "--policy", choices=("learned", "argmax", "uniform", "base", *AVAILABLE_TASKS), default="learned"
     )
     run = common(
-        "experiment", "Run preflight, three experts, four router ablations and evaluation sequentially"
+        "experiment", "Run preflight, selected experts, four router ablations and evaluation sequentially"
     )
     run.add_argument("--train-cache", required=True)
     run.add_argument("--eval-set", required=True)
@@ -106,6 +121,7 @@ def parser():
     run.add_argument("--import-bank", help="Optional already-trained compatible bank with manifests")
     run.add_argument("--lpips", action="store_true")
     router_option(run)
+    tasks_option(run)
     return root
 
 
@@ -123,7 +139,9 @@ def dispatch(args):
     if args.command == "smoke":
         from .smoke import smoke
 
-        return smoke(args.output, router_architecture=args.router_architecture)
+        return smoke(
+            args.output, router_architecture=args.router_architecture, tasks=args.tasks or PHOTO_TASKS
+        )
     profile = get_profile(
         args.profile,
         rank=args.rank,
@@ -137,13 +155,22 @@ def dispatch(args):
         from .data import prepare_cache
 
         manifest = prepare_cache(
-            args.images, args.output, args.assets, profile, args.variants, args.seed, args.device
+            args.images,
+            args.output,
+            args.assets,
+            profile,
+            args.variants,
+            args.seed,
+            args.device,
+            tasks=args.tasks or PHOTO_TASKS,
         )
         return {"output": str(Path(args.output).resolve()), "records": len(manifest["records"])}
     if args.command == "make-eval":
         from .evaluation import make_eval_set
 
-        manifest = make_eval_set(args.images, args.output, profile, args.variants, args.seed)
+        manifest = make_eval_set(
+            args.images, args.output, profile, args.variants, args.seed, tasks=args.tasks or PHOTO_TASKS
+        )
         return {"output": str(Path(args.output).resolve()), "pairs": len(manifest["records"])}
     if args.command == "preflight":
         from .preflight import preflight
@@ -157,6 +184,7 @@ def dispatch(args):
             args.device,
             args.seed,
             router_architecture=args.router_architecture,
+            tasks=args.tasks,
         )
     if args.command.startswith("train-"):
         from .training import run_training
@@ -178,6 +206,7 @@ def dispatch(args):
             device=args.device,
             text_path=args.text,
             router_architecture=getattr(args, "router_architecture", None),
+            tasks=args.tasks,
         )
     if args.command == "infer":
         from .inference import restore_file
@@ -229,6 +258,7 @@ def dispatch(args):
             args.lpips,
             imported_bank=args.import_bank,
             router_architecture=args.router_architecture,
+            tasks=args.tasks,
         )
     raise ValueError(f"Unknown command: {args.command}")
 

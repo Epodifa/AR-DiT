@@ -1,3 +1,4 @@
+import pytest
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 
@@ -5,6 +6,7 @@ from aoe_dit.backend import tiny_transformer
 from aoe_dit.inference import denoise
 from aoe_dit.mixing import ExpertBank
 from aoe_dit.router import Router
+from aoe_dit.tasks import PHOTO_TASKS
 
 
 def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
@@ -56,3 +58,40 @@ def test_denoise_reproducible_with_image_and_time_routing(monkeypatch):
     changed_image, changed_trace = denoise(**{**kwargs, "image": 1 - kwargs["image"]})
     assert changed_trace[0]["alpha"] != trace[0]["alpha"]
     assert not torch.equal(first, changed_image)
+
+
+@pytest.mark.parametrize("policy", ["learned", "argmax", "uniform", "base", *PHOTO_TASKS])
+def test_seven_expert_inference_policies_use_the_declared_order(policy):
+    torch.set_num_threads(1)
+    tasks = tuple(reversed(PHOTO_TASKS))
+    model = tiny_transformer().eval()
+    ExpertBank(model, rank=2, tasks=tasks)
+    router = Router(experts=len(tasks)).eval()
+    latent, trace = denoise(
+        model,
+        FlowMatchEulerDiscreteScheduler(),
+        torch.randn(1, 16, 8, 8),
+        torch.rand(1, 3, 16, 16),
+        torch.randn(1, 5, 32),
+        torch.randn(1, 16),
+        router,
+        steps=2,
+        seed=1,
+        device="cpu",
+        dtype=torch.float32,
+        policy=policy,
+        tasks=tasks,
+    )
+    assert torch.isfinite(latent).all()
+    alpha = torch.tensor(trace[0]["alpha"])
+    assert alpha.shape == (1, 7)
+    if policy == "base":
+        assert not alpha.any()
+    else:
+        torch.testing.assert_close(alpha.sum(-1), torch.ones(1))
+    if policy in tasks:
+        assert alpha[0, tasks.index(policy)] == 1
+    if policy == "argmax":
+        assert int((alpha > 0).sum()) == 1
+    if policy == "uniform":
+        torch.testing.assert_close(alpha, torch.full((1, 7), 1 / 7))

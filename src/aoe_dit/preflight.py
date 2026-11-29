@@ -7,10 +7,11 @@ import torch
 
 from .assets import load_text
 from .backend import load_scheduler, load_transformer
-from .checkpoints import load_bank, write_json
+from .checkpoints import bank_tasks, load_expert, write_json
 from .memory import MemoryGuard
 from .mixing import ExpertBank
 from .router import DEFAULT_ARCHITECTURE, Router
+from .tasks import PHOTO_TASKS, validate_tasks
 from .training import train_update
 
 
@@ -23,6 +24,7 @@ def preflight(
     device="cuda",
     seed=11,
     router_architecture=DEFAULT_ARCHITECTURE,
+    tasks=None,
 ):
     if updates < 2:
         raise ValueError("Use at least two optimizer updates to include persistent Adam state")
@@ -39,10 +41,14 @@ def preflight(
     }
     try:
         guard = MemoryGuard(profile, device)
+        imported_tasks = bank_tasks(bank_dir) if bank_dir is not None else ()
+        tasks = validate_tasks(tasks if tasks is not None else (imported_tasks or PHOTO_TASKS))
+        probe_tasks = [task for task in tasks if task not in imported_tasks]
+        report.update(tasks=list(tasks), synthetic_probe_experts=bool(probe_tasks), probe_tasks=probe_tasks)
         torch.manual_seed(seed)
         dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
         model = load_transformer(assets, device, dtype)
-        bank = ExpertBank(model, profile.rank)
+        bank = ExpertBank(model, profile.rank, tasks=tasks)
         if profile.checkpointing:
             bank.enable_checkpointing()
         scheduler = load_scheduler(assets)
@@ -57,7 +63,7 @@ def preflight(
             ),
         }
         batches = [batch] * profile.accumulation
-        params = bank.train_expert("noise")
+        params = bank.train_expert(tasks[0])
         report["expert_parameters_each"] = sum(p.numel() for p in params)
         report["base_parameters"] = sum(p.numel() for p in model.parameters()) - (
             report["expert_parameters_each"] * len(bank.tasks)
@@ -76,7 +82,7 @@ def preflight(
                 device,
                 dtype,
                 seed + update,
-                task="noise",
+                task=tasks[0],
                 guard=guard,
             )
         report["expert_training_memory"] = guard.report()
@@ -85,15 +91,17 @@ def preflight(
         gc.collect()
         if torch.device(device).type == "cuda":
             torch.cuda.empty_cache()
-        if bank_dir:
-            load_bank(bank, bank_dir)
-        else:
-            # Probe-only nonidentical frozen experts, NEVER exported as trained experts.
-            with torch.no_grad():
-                for layer in bank.layers.values():
-                    for adapter in layer.adapters:
-                        adapter.b.normal_(std=0.001)
-        router = Router(architecture=router_architecture).to(device)
+        # Every requested adapter is resident even when expanding a partial bank.
+        # Missing experts use probe-only deltas, NEVER exported as trained experts.
+        with torch.no_grad():
+            for layer in bank.layers.values():
+                for adapter in layer.adapters:
+                    adapter.b.normal_(std=0.001)
+        for task in tasks:
+            if task in imported_tasks:
+                load_expert(bank, task, Path(bank_dir) / task)
+        bank.freeze()
+        router = Router(experts=len(tasks), architecture=router_architecture).to(device)
         report["router"] = router.specification()
         report["router_parameters"] = sum(p.numel() for p in router.parameters())
         optimizer = torch.optim.AdamW(router.parameters(), lr=3e-4, foreach=False)

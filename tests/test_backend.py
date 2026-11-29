@@ -6,19 +6,20 @@ import torch
 from aoe_dit.backend import predict_velocity, tiny_transformer
 from aoe_dit.mixing import ExpertBank
 from aoe_dit.router import Router
+from aoe_dit.tasks import PHOTO_TASKS
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_real_dit4sr_architecture_frozen_router_backward(dtype):
     torch.manual_seed(5)
     model = tiny_transformer().to(dtype=dtype)
-    bank = ExpertBank(model, rank=2)
+    bank = ExpertBank(model, rank=2, tasks=PHOTO_TASKS)
     for layer in bank.layers.values():
         with torch.no_grad():
             for adapter in layer.adapters:
                 adapter.b.normal_(std=0.05)
     bank.enable_checkpointing()
-    router = Router()
+    router = Router(experts=len(PHOTO_TASKS))
     image = torch.rand(2, 3, 32, 32)
     time = torch.tensor([0.2, 0.8])
     before = {k: p.clone() for k, p in model.named_parameters()}

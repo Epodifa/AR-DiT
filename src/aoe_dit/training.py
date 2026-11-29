@@ -11,6 +11,7 @@ from .assets import load_text
 from .backend import load_scheduler, load_transformer, predict_velocity
 from .checkpoints import (
     bank_fingerprint,
+    bank_tasks,
     load_bank,
     load_expert,
     load_router,
@@ -24,6 +25,7 @@ from .data import LatentCache
 from .memory import autocast_context, memory_run
 from .mixing import ExpertBank
 from .router import DEFAULT_ARCHITECTURE, Router
+from .tasks import validate_tasks
 
 
 def sample_flow(clean, scheduler, generator):
@@ -111,11 +113,12 @@ def run_training(
     device="cuda",
     text_path=None,
     router_architecture=None,
+    tasks=None,
 ):
     if steps < 1 or save_every < 1:
         raise ValueError("steps and save_every must be positive")
     if task is None and bank_dir is None:
-        raise ValueError("Router training requires --bank containing all three trained experts")
+        raise ValueError("Router training requires --bank containing the selected trained experts")
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a new output directory; --resume reads a prior checkpoint")
@@ -124,9 +127,15 @@ def run_training(
         torch.manual_seed(seed)
         device = guard.device
         dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
-        dataset = LatentCache(cache, task=task, hr_size=profile.hr_size, scale=profile.scale)
+        if task is None:
+            saved_tasks = bank_tasks(bank_dir)
+            if tasks is not None and validate_tasks(tasks) != saved_tasks:
+                raise ValueError("Selected tasks differ from the bank task order")
+            tasks = saved_tasks
+        dataset = LatentCache(cache, task=task, hr_size=profile.hr_size, scale=profile.scale, tasks=tasks)
+        tasks = dataset.tasks
         model = load_transformer(assets, device, dtype)
-        bank = ExpertBank(model, profile.rank)
+        bank = ExpertBank(model, profile.rank, tasks=tasks)
         if profile.checkpointing:
             bank.enable_checkpointing()
         scheduler = load_scheduler(assets)
@@ -144,14 +153,16 @@ def run_training(
             load_bank(bank, bank_dir)
             fingerprint = bank_fingerprint(bank_dir)
             if resume:
-                router, previous = load_router(resume, fingerprint)
+                router, previous = load_router(resume, fingerprint, tasks=tasks)
                 if router.mode != mode:
                     raise ValueError("Resume router mode differs from --mode")
                 if router_architecture is not None and router.architecture != router_architecture:
                     raise ValueError("Resume router architecture differs from --router-architecture")
                 start_step = previous["training"]["steps"]
             else:
-                router = Router(mode=mode, architecture=router_architecture or DEFAULT_ARCHITECTURE)
+                router = Router(
+                    experts=len(tasks), mode=mode, architecture=router_architecture or DEFAULT_ARCHITECTURE
+                )
             router = router.to(device).train()
             parameters = list(router.parameters())
         learning_rate = learning_rate or (1e-4 if task else 3e-4)
@@ -191,6 +202,7 @@ def run_training(
                 "task": task,
                 "mode": mode,
                 "router": router.specification() if router is not None else None,
+                "tasks": list(tasks),
                 "trainable_parameters": sum(p.numel() for p in parameters),
             },
         )
@@ -232,7 +244,7 @@ def run_training(
                         # Freeze invariant also checked by tests, and bank bytes bound to router metadata.
                         if any(p.requires_grad or p.grad is not None for p in model.parameters()):
                             raise RuntimeError("Frozen bank invariant violated")
-                        save_router(router, checkpoint, fingerprint, metadata)
+                        save_router(router, checkpoint, fingerprint, metadata, tasks=tasks)
                     torch.save(optimizer.state_dict(), checkpoint / "optimizer.pt")
                     write_json(output / "latest.json", {"checkpoint": checkpoint.name})
         return str(checkpoint.resolve())

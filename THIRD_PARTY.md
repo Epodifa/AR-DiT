@@ -32,6 +32,14 @@ run on CPU, and are not distributed in this source tree.
 
 # Method sources
 
+- [InstructIR](https://arxiv.org/abs/2401.16468): evidence that denoising,
+  deblurring, dehazing, and low-light enhancement are established restoration
+  tasks. The photo expert bank implements its own synthetic degradation proxies;
+  no InstructIR code, data, or weights are imported and no result is transferred.
+- [PyTorch grouped convolution](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.conv2d.html)
+  and [padding](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.pad.html):
+  channel-preserving blur kernels with replicated image borders during data preparation.
+
 - [AirNet encoder](https://github.com/XLearning-SCU/2022-CVPR-AirNet/blob/bedea82f7f7a71f135bcc026fd02ea9f2feaa710/net/encoder.py)
   and [DASR encoder](https://github.com/SYSU-SAIL/DASR/blob/51524af8021c94a502ee002e135867a1b75dc7d0/model/blindsr.py):
   motivation for degradation representation capacity around 1.3M parameters.

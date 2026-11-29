@@ -9,10 +9,11 @@ from safetensors.torch import load_file, save_file
 
 from aoe_dit import training
 from aoe_dit.backend import tiny_transformer
-from aoe_dit.checkpoints import bank_fingerprint, save_expert, write_json
+from aoe_dit.checkpoints import bank_fingerprint, save_expert, sha256, write_json
 from aoe_dit.config import BASE_REPO, BASE_REVISION, get_profile
 from aoe_dit.data import LatentCache, prepare_cache
 from aoe_dit.mixing import ExpertBank
+from aoe_dit.tasks import LEGACY_TASKS, PHOTO_TASKS
 
 
 def test_latent_cache_with_real_small_vae(tmp_path):
@@ -36,7 +37,7 @@ def test_latent_cache_with_real_small_vae(tmp_path):
     images.mkdir()
     Image.new("RGB", (80, 80), (100, 140, 180)).save(images / "source.png")
     profile = get_profile("32gb", hr_size=64, rank=2, accumulation=1)
-    manifest = prepare_cache(images, tmp_path / "cache", tmp_path, profile, vae=vae)
+    manifest = prepare_cache(images, tmp_path / "cache", tmp_path, profile, vae=vae, tasks=LEGACY_TASKS)
     assert len(manifest["records"]) == 4
     batch = LatentCache(tmp_path / "cache", task="jpeg", hr_size=64, scale=4).batch(
         1, torch.Generator().manual_seed(0)
@@ -177,6 +178,18 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, 
     profile = get_profile(profile_name, hr_size=64, steps=2)
     prepare_cache(tmp_path / "train", tmp_path / "cache", assets, profile, vae=vae)
     make_eval_set(tmp_path / "validation", tmp_path / "eval", profile)
+    imported_bank = None
+    imported_hashes = {}
+    if profile_name == "32gb":
+        imported_bank = tmp_path / "legacy-bank"
+        old = ExpertBank(copy.deepcopy(model), rank=profile.rank)
+        with torch.no_grad():
+            for layer in old.layers.values():
+                for adapter in layer.adapters:
+                    adapter.b.normal_(std=0.01)
+        for task in LEGACY_TASKS:
+            save_expert(old, task, imported_bank / task, {"steps": 1, "purpose": "legacy test fixture"})
+            imported_hashes[task] = sha256(imported_bank / task / "adapter.safetensors")
     result = experiment(
         assets,
         tmp_path / "cache",
@@ -186,16 +199,23 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, 
         expert_steps=1,
         router_steps=1,
         device="cpu",
+        imported_bank=imported_bank,
     )
-    assert set(result) == {"base", "noise", "blur", "jpeg", "uniform", "constant", "time", "input", "both"}
-    assert all(value["all"]["count"] == 4 for value in result.values())
+    assert set(result) == {"base", *PHOTO_TASKS, "uniform", "constant", "time", "input", "both"}
+    assert all(value["all"]["count"] == 8 for value in result.values())
     assert Image.open(tmp_path / "run/evaluation/both/000000-noise.png").size == (64, 64)
     memory = json.loads((tmp_path / "run/preflight.json").read_text())
     assert memory["status"] == "cpu_only_not_vram_verified"
     assert memory["router"]["architecture"] == "residual"
-    assert memory["router_parameters"] == 1326979
-    for task in ("noise", "blur", "jpeg"):
+    assert memory["router_parameters"] == 1328007
+    assert memory["tasks"] == list(PHOTO_TASKS)
+    assert memory["probe_tasks"] == list(PHOTO_TASKS[3:] if imported_bank else PHOTO_TASKS)
+    for task in PHOTO_TASKS:
         assert (tmp_path / "run/bank" / task / "manifest.json").is_file()
+    for task, expected in imported_hashes.items():
+        assert sha256(tmp_path / "run/bank" / task / "adapter.safetensors") == expected
+        assert sha256(imported_bank / task / "adapter.safetensors") == expected
+        assert not (tmp_path / "run/experts" / task).exists()
     for mode in ("constant", "time", "input", "both"):
         report = json.loads((tmp_path / "run/routers" / mode / "memory.json").read_text())
         assert report["profile"] == profile.to_dict()
@@ -203,6 +223,8 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, 
         run = json.loads((tmp_path / "run/routers" / mode / "run.json").read_text())
         assert run["router"]["architecture"] == "residual"
         assert run["router"]["mode"] == mode
+        assert run["router"]["experts"] == 7
+        assert run["tasks"] == list(PHOTO_TASKS)
 
     # Run a real multi-tile rectangular image through the trained bank and router.
     source = tmp_path / "rectangular.png"
@@ -218,6 +240,9 @@ def test_complete_experiment_on_small_real_architectures(tmp_path, monkeypatch, 
         device="cpu",
     )
     assert Image.open(restored).size == (37 * 4, 17 * 4)
-    traces = json.loads(restored.with_suffix(".routing.json").read_text())["tiles"]
+    routing = json.loads(restored.with_suffix(".routing.json").read_text())
+    assert routing["tasks"] == list(PHOTO_TASKS)
+    traces = routing["tiles"]
     assert len(traces) > 1
     assert all(len(tile["steps"]) == 2 for tile in traces)
+    assert all(len(tile["steps"][0]["alpha"][0]) == 7 for tile in traces)

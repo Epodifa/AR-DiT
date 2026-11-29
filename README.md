@@ -2,18 +2,30 @@
 
 The default implementation is a photo super-resolution experiment package with frozen task-specific experts. See the [replacement rationale and instructions for accessing the previous implementation](docs/implementation-decision.md) for a comparison with the original class-conditional shared-basis model. The previous `AoE_DiT`/`AR_DiT` Python APIs and checkpoint formats are incompatible with this package.
 
-This research code mixes **parameter deltas from frozen task-specific DiT experts** according to the input image's condition and the current denoising timestep. The default tasks are `noise`, `blur`, and `jpeg`, with 4× upsampling.
+This research code mixes **parameter deltas from frozen task-specific DiT experts** according to the input image's condition and the current denoising timestep. New photo datasets default to **seven tasks**: `noise`, `blur`, `jpeg`, `motion`, `defocus`, `lowlight`, and `haze`, with 4× upsampling.
 
-The model uses **one public DiT4SR-q backbone and three task-specific LoRAs**. Each LoRA is first trained on its task's data. The backbone and all LoRAs are then frozen while only the input feature CNN and router are trained. Each denoising step runs the DiT once.
+The model uses **one public DiT4SR-q backbone and a configurable bank of task-specific LoRAs**. Each LoRA is first trained on its task's data. The backbone and all LoRAs are then frozen while only the input feature CNN and router are trained. Each denoising step runs the DiT once.
 
 ```math
 \alpha(y,t)=\operatorname{softmax}(g_\phi(c_\phi(y),t)),\qquad
-W_\ell(y,t)=W_\ell^{SR}+\sum_{k\in\{noise,blur,jpeg\}}\alpha_k(y,t)s_kB_{\ell,k}A_{\ell,k}
+W_\ell(y,t)=W_\ell^{SR}+\sum_{k=1}^{K}\alpha_k(y,t)s_kB_{\ell,k}A_{\ell,k}
 ```
 
 Each linear layer computes `W0(x) + Σ α[k] B[k](A[k](x))`, giving the exact sum of LoRA deltas without averaging `A` and `B` independently. Coefficients can differ between images; all DiT blocks share the coefficients for a given image and timestep. The input CNN reads LR RGB and high-frequency residuals without requiring ground-truth degradation labels.
 
-The default **residual router has 1,326,979 trainable parameters** in `both` mode. Its image encoder uses three residual stages (64/128/256 channels) with GroupNorm, followed by a timestep-conditioned mixing head. The image is encoded once per inference tile; only the head runs at each denoising step. Both memory profiles use this router. The original 62,627-parameter router remains available with `--router-architecture small`. See [router architecture and compatibility](docs/router-architecture.md).
+The default **residual router has 1,328,007 trainable parameters** for seven experts in `both` mode (1,326,979 for the original three). Its image encoder uses three residual stages (64/128/256 channels) with GroupNorm, followed by a timestep-conditioned mixing head. The image is encoded once per inference tile; only the head runs at each denoising step. Both memory profiles use this router. The original small architecture remains available with `--router-architecture small`. See [router architecture and compatibility](docs/router-architecture.md).
+
+| Expert | Specialization |
+| --- | --- |
+| `noise` | Additive image noise |
+| `blur` | Gaussian blur, retained for compatibility |
+| `jpeg` | JPEG compression artifacts |
+| `motion` | Directional motion blur |
+| `defocus` | Out-of-focus optical blur |
+| `lowlight` | Low exposure with signal-dependent noise |
+| `haze` | Haze and reduced contrast |
+
+Use `--tasks` to choose an ordered subset. Existing three-expert banks and routers remain usable. See [expanding and reusing expert banks](docs/expert-bank.md) for migration and memory costs.
 
 ## Two VRAM profiles
 
@@ -24,8 +36,9 @@ The default **residual router has 1,326,979 trainable parameters** in `both` mod
 | Shared DiT4SR-q parameters | 2,716,814,144 | Same |
 | LoRA rank per expert | 8 | 32 |
 | Trainable parameters per expert | 6,586,368 | 26,345,472 |
-| Combined FP32 weights of three experts | About 79 MB | About 316 MB |
-| Default input-and-timestep router parameters | 1,326,979 | Same |
+| Combined FP32 weights of seven experts | About 184 MB | About 738 MB |
+| Original three-expert weights | About 79 MB | About 316 MB |
+| Seven-expert input-and-timestep router parameters | 1,328,007 | Same |
 | Square HR crop/tile | 512×512 | 512×512 |
 | Training microbatch | 1 | 2 |
 | Gradient accumulation | 8 | 4 |
@@ -44,7 +57,7 @@ CUDA setup resolves the current device index, requires native BF16 support, and 
 ## Verification status
 
 - Two official DiT4SR source files and the **6,588,529,984-byte DiT4SR-q checkpoint** were imported. BF16 CPU loading and adapter installation on 196 target layers were verified.
-- No compatible pretrained DiT4SR expert bank for `noise/blur/jpeg` was found. The imported backbone provides general SR; the three task experts must be trained using this code. The `q/f/r1` variants are not treated as distinct task experts.
+- The imported backbone provides general SR. This repository supplies training pipelines for seven task experts; task-specialized adapter weights must be trained or imported from a compatible bank. The `q/f/r1` variants are not treated as distinct task experts.
 - A small instance of the **actual DiT4SR architecture** verified expert training → router training with a frozen bank → checkpoint reloading → denoising. This does not establish pretrained SR quality or GPU memory usage.
 - The development host is macOS without CUDA. **Actual 32GB/80GB memory usage, real-photo restoration quality, and long-run training convergence remain unverified.**
 - The SD3.5 VAE and scheduler download remains incomplete because it requires access approval and authentication for the user's Hugging Face account. After approval, continue with `fetch --component base` below.
@@ -102,9 +115,11 @@ aoe-dit make-eval --images /absolute/path/to/validation-HR \
   --output data/eval --profile 32gb --variants 1 --seed 10000
 ```
 
-Both profiles use the same resolution and scale, so they share the cache and evaluation data. `prepare` generates noise, blur, JPEG, and mixed examples for each HR crop. Noise is Gaussian noise in LR RGB; blur applies Gaussian blur at HR before downsampling; JPEG compresses the LR image. The mixed sequence is blur → downsampling → noise → JPEG. The manifest records degradation types, strengths, and seeds. Caching the VAE posterior **mode** supports reproducibility.
+Both profiles use the same resolution and scale, so they share the cache and evaluation data. `prepare` generates seven single-task examples and one mixed example for each HR crop. Motion uses a directional line kernel; defocus uses a disk kernel; low light uses an RGB exposure/gamma/noise proxy; haze uses a synthetic transmission field. Photo mixtures select two or three tasks, with at most one blur type. The manifest records task order, degradation components, strengths, and seeds. Caching the VAE posterior **mode** supports reproducibility.
 
-This degradation model is intended for initial controlled experiments. It has not been validated as a comprehensive model of camera RAW noise, motion blur, spatially mixed degradation, or repeated recompression. Each cached variant reuses a fixed crop and degradation, so prepare enough original images and variants.
+Add `--tasks noise blur jpeg` to both data commands to reproduce the original task set. Its mixed recipe remains blur → downsampling → noise → JPEG. Experiments read task selection from the cache; explicit `--tasks` can select a subset. Router training excludes mixed samples containing tasks outside that subset.
+
+These degradations support initial controlled experiments. The motion and defocus kernels are spatially invariant, low light is not a calibrated RAW camera simulation, and haze transmission does not use scene depth. They do not establish performance on real photos. Each cached variant reuses a fixed crop and degradation, so prepare enough original images and variants and evaluate on real paired data separately.
 
 ## Memory preflight
 
@@ -115,7 +130,7 @@ aoe-dit preflight --profile 80gb --assets assets --output runs/preflight-80gb.js
 
 Preflight loads the full-size DiT and performs three optimizer updates per training stage by default. Each update uses the profile's accumulation setting, including memory measurements after Adam state has been allocated. Synthetic expert deltas used to probe router training are **used only for the check and never exported as expert checkpoints**. To check an already trained bank, add `--bank runs/32gb/bank`.
 
-Preflight measures the default 1.33M residual router and records its architecture and exact parameter count. Use the same `--router-architecture` for preflight and training; `experiment` propagates it automatically.
+Preflight defaults to all seven experts, or the tasks of `--bank` when supplied. It records the selected tasks, router architecture, and exact parameter counts. Pass `--tasks` when measuring a subset or expanding an existing bank. `experiment` propagates its task order and `--router-architecture` automatically, including all new adapters when reusing a partial bank.
 
 On OOM, inspect the output JSON, adjust settings such as `--microbatch 1 --accumulation 8`, and save a new report. If you reduce the HR size, rebuild the latent cache with the same `--hr-size`. The code does not silently change resolution or scale.
 
@@ -129,8 +144,8 @@ bash scripts/run_80gb.sh data/train-cache data/eval runs/80gb
 Each command runs the following stages **sequentially**:
 
 1. Measure actual GPU memory usage with preflight.
-2. Train the noise, blur, and JPEG experts separately, with 2,000 optimizer steps each by default.
-3. Freeze the three experts and backbone, then **train separate** `constant`, `time`, `input`, and `both` routers, with 1,000 steps each by default.
+2. Train each selected task expert separately, with 2,000 optimizer steps each by default. Imported compatible experts are reused; missing experts are trained.
+3. Freeze all experts and the backbone, then **train separate** `constant`, `time`, `input`, and `both` routers, with 1,000 steps each by default.
 4. Compare the base model, each single expert, uniform mixing, and all four routers using the same bank, evaluation images, seed, and 40 denoising steps.
 5. Save images, per-step mixing coefficients, per-task PSNR/SSIM, timings, and memory reports.
 
@@ -182,7 +197,9 @@ bank/
   jpeg/{adapter.safetensors,manifest.json}
 ```
 
-Use the `aoe-dit-expert-v1` format produced by `save_expert()`. Validation checks the backbone ID/revision, original source revision, task, rank, LoRA scale, target layers, tensor shapes, SHA256 hashes, and training steps. Renaming files does not make SDXL/UNet LoRAs or weights from different DiT backbones compatible. Each router is also bound to the **fingerprints of all three expert files used during training** and rejects a different bank. Automatic conversion from other libraries' formats is not included.
+This layout is a valid legacy bank. A seven-task bank adds `motion/`, `defocus/`, `lowlight/`, and `haze/`, plus `bank.json` recording output order. `experiment` assembles that manifest automatically. For example, a seven-task experiment with `--import-bank runs/old-three/bank` reuses those three adapters and trains the four additions.
+
+Use the `aoe-dit-expert-v1` format produced by `save_expert()`. Validation checks the backbone ID/revision, original source revision, task, rank, LoRA scale, target layers, tensor shapes, SHA256 hashes, and training steps. An expert's recorded training task list need not equal the destination bank, allowing reuse in an expanded bank. Renaming files does not make SDXL/UNet LoRAs or weights from different DiT backbones compatible. Each router is bound to the **ordered fingerprints of every expert used during training** and rejects a different bank. Changing the task set requires a new router training run. Automatic conversion from other libraries' formats is not included.
 
 ## Upsampling a photo
 
@@ -196,7 +213,7 @@ Rectangular photos are processed as square HR tiles, with weighted blending in o
 
 The default uses the official null-prompt conditioning and CFG=1. These conditions differ from official DiT4SR results that use captions, LLaVA, and CFG. `--text` accepts safetensors containing `[1,L,4096] text` and `[1,2048] pooled` embeddings from the same base model. The text hashes must match between router training and inference.
 
-Use `--policy uniform|noise|blur|jpeg|base` for comparisons. `--policy argmax` is an **inference diagnostic** that applies argmax to a trained soft router; it is not a separately trained hard-routing model.
+Use `--policy uniform|base` or any task name present in the bank for comparisons. `--policy argmax` is an **inference diagnostic** that applies argmax to a trained soft router; it is not a separately trained hard-routing model. Inference detects the task set and output order from the saved bank and router.
 
 ## Evaluation and outputs
 
@@ -210,7 +227,7 @@ PSNR and SSIM use `[0,1]` RGB without border cropping. SSIM uses an 11×11 Gauss
 
 - `comparison.json`: Per-task comparisons across the experiment.
 - `evaluation/*/metrics.json`: Per-image and per-task quality metrics and timings.
-- `evaluation/*/*.routing.json`: Expert coefficients for each tile and denoising step.
+- `evaluation/*/*.routing.json`: Ordered task names and expert coefficients for each tile and denoising step.
 - `*/memory.json`, `preflight.json`: GPU type, budget, peak allocated/reserved memory, and total GPU usage samples.
 - `experts/*/checkpoint-*`, `routers/*/checkpoint-*`: Safetensors, manifests, and Adam state for resuming.
 - `loss.jsonl`, `run.json`, `latest.json`: Training curves, configuration, and the latest checkpoint location.
@@ -223,6 +240,7 @@ First verify that each expert improves on its assigned task. Then evaluate wheth
 | --- | --- |
 | `mixing.py` | Exact LoRA delta summation, expert freezing, and coefficient preservation during checkpoint recomputation |
 | `router.py` | Input CNN, timestep router, and four conditioning ablations |
+| `tasks.py` | Supported task names and legacy/photo task sets |
 | `training.py` | Task expert training, router training with a frozen bank, and optimizer resume |
 | `data.py` | Degradation generation, VAE caching, and tile geometry |
 | `inference.py` | FlowMatch Euler inference and tile blending |

@@ -9,10 +9,11 @@ from torch.nn import functional as F
 
 from .assets import load_text
 from .backend import decode_latent, encode_image, load_scheduler, load_transformer, load_vae, predict_velocity
-from .checkpoints import bank_fingerprint, load_bank, load_router, sha256, write_json
+from .checkpoints import bank_fingerprint, bank_tasks, load_bank, load_router, sha256, write_json
 from .data import blend_tiles, image_tensor, read_image, square_tiles, tensor_image
 from .memory import MemoryGuard, autocast_context, memory_run
 from .mixing import ExpertBank
+from .tasks import LEGACY_TASKS, validate_tasks
 
 
 def inference_schedule(scheduler, steps, device, latent_size):
@@ -40,7 +41,12 @@ def denoise(
     dtype,
     policy="learned",
     guard=None,
+    tasks=LEGACY_TASKS,
 ):
+    tasks = validate_tasks(tasks)
+    count = len(tasks)
+    if router is not None and router.experts != count:
+        raise ValueError("Router output count differs from the selected expert tasks")
     schedule = copy.deepcopy(scheduler)
     inference_schedule(schedule, steps, device, low_resolution.shape[-1])
     generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -59,14 +65,14 @@ def denoise(
                 alpha = router.coefficients(features, normalized)
                 if policy == "argmax":
                     # Diagnostic only; this is NOT a separately trained hard-routing baseline.
-                    alpha = F.one_hot(alpha.argmax(-1), 3).float()
+                    alpha = F.one_hot(alpha.argmax(-1), count).float()
             elif policy == "uniform":
-                alpha = torch.full((latent.shape[0], 3), 1 / 3, device=device)
+                alpha = torch.full((latent.shape[0], count), 1 / count, device=device)
             elif policy == "base":
-                alpha = torch.zeros(latent.shape[0], 3, device=device)
-            elif policy in ("noise", "blur", "jpeg"):
-                index = ("noise", "blur", "jpeg").index(policy)
-                alpha = F.one_hot(torch.full((latent.shape[0],), index, device=device), 3).float()
+                alpha = torch.zeros(latent.shape[0], count, device=device)
+            elif policy in tasks:
+                index = tasks.index(policy)
+                alpha = F.one_hot(torch.full((latent.shape[0],), index, device=device), count).float()
             else:
                 raise ValueError(f"Unknown inference policy: {policy}")
             velocity = predict_velocity(model, latent, lr, times, text, pooled, alpha)
@@ -94,15 +100,18 @@ class Restorer:
         self.profile, self.device, self.policy = profile, device, policy
         self.dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
         self.model = load_transformer(assets, device, self.dtype)
+        self.tasks = bank_tasks(bank_dir) if bank_dir is not None else LEGACY_TASKS
         self.bank = None
         if policy != "base":
-            self.bank = ExpertBank(self.model, profile.rank)
+            self.bank = ExpertBank(self.model, profile.rank, tasks=self.tasks)
             load_bank(self.bank, bank_dir)
         self.router, self.router_metadata = (None, None)
         if policy in ("learned", "argmax"):
             if not router_dir:
                 raise ValueError("Provide --router for learned/argmax inference")
-            self.router, self.router_metadata = load_router(router_dir, bank_fingerprint(bank_dir))
+            self.router, self.router_metadata = load_router(
+                router_dir, bank_fingerprint(bank_dir), tasks=self.tasks
+            )
             self.router.to(device).eval()
             expected_text = self.router_metadata["training"].get("text_sha256")
             if expected_text and expected_text != sha256(
@@ -151,6 +160,7 @@ class Restorer:
                 self.dtype,
                 self.policy,
                 self.guard,
+                tasks=self.tasks,
             )
             output = decode_latent(self.vae, z)[0]
             restored.append((y, x, output))
@@ -181,6 +191,7 @@ def restore_file(
         result, traces = restorer.restore(read_image(input_path), seed, overlap)
         result.save(output_path)
         write_json(
-            output_path.with_suffix(".routing.json"), {"policy": policy, "seed": seed, "tiles": traces}
+            output_path.with_suffix(".routing.json"),
+            {"policy": policy, "seed": seed, "tasks": list(restorer.tasks), "tiles": traces},
         )
     return str(output_path.resolve())

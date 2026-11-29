@@ -7,12 +7,12 @@ from pathlib import Path
 
 import torch
 
-from .checkpoints import write_json
+from .checkpoints import bank_tasks, save_bank_manifest, write_json
 from .data import assert_disjoint
 from .evaluation import evaluate
-from .mixing import TASKS
 from .preflight import preflight
 from .router import DEFAULT_ARCHITECTURE
+from .tasks import dataset_tasks, validate_tasks
 from .training import run_training
 
 
@@ -36,6 +36,7 @@ def experiment(
     with_lpips=False,
     imported_bank=None,
     router_architecture=DEFAULT_ARCHITECTURE,
+    tasks=None,
 ):
     output = Path(output)
     if output.exists() and any(output.iterdir()):
@@ -43,6 +44,10 @@ def experiment(
     train = json.loads((Path(train_cache) / "manifest.json").read_text())
     validation = json.loads((Path(eval_set) / "manifest.json").read_text())
     assert_disjoint(train, validation)
+    tasks = validate_tasks(tasks) if tasks is not None else dataset_tasks(train)
+    if not set(tasks).issubset(dataset_tasks(train)) or not set(tasks).issubset(dataset_tasks(validation)):
+        raise ValueError("Training/evaluation data must cover the selected tasks; prepare matching datasets")
+    imported_tasks = bank_tasks(imported_bank) if imported_bank is not None else ()
     output.mkdir(parents=True, exist_ok=True)
     write_json(
         output / "experiment.json",
@@ -53,6 +58,8 @@ def experiment(
             "router_steps": router_steps,
             "modes": list(modes),
             "router_architecture": router_architecture,
+            "tasks": list(tasks),
+            "reused_experts": [task for task in tasks if task in imported_tasks],
         },
     )
     preflight(
@@ -62,14 +69,15 @@ def experiment(
         bank_dir=imported_bank,
         device=device,
         router_architecture=router_architecture,
+        tasks=tasks,
     )
     release_device()
     bank = output / "bank"
-    if imported_bank:
-        # Actual compatibility/freeze checks occur in each training/evaluation loader.
-        shutil.copytree(imported_bank, bank, ignore=shutil.ignore_patterns("optimizer.pt"))
-    else:
-        for task in TASKS:
+    for task in tasks:
+        if task in imported_tasks:
+            # Preflight checks identity/rank/targets/checksums before reuse.
+            checkpoint = Path(imported_bank) / task
+        else:
             checkpoint = run_training(
                 assets,
                 train_cache,
@@ -79,9 +87,11 @@ def experiment(
                 task=task,
                 seed=seed,
                 device=device,
+                tasks=tasks,
             )
-            shutil.copytree(checkpoint, bank / task, ignore=shutil.ignore_patterns("optimizer.pt"))
-            release_device()
+        shutil.copytree(checkpoint, bank / task, ignore=shutil.ignore_patterns("optimizer.pt"))
+        release_device()
+    save_bank_manifest(bank, tasks)
     routers = {}
     for mode in modes:
         routers[mode] = run_training(
@@ -95,11 +105,12 @@ def experiment(
             router_architecture=router_architecture,
             seed=seed,
             device=device,
+            tasks=tasks,
         )
         release_device()
     reports = {}
     # Identical seeds, input pairs, denoising steps and expert bank across every comparison.
-    for policy in ("base", "noise", "blur", "jpeg", "uniform"):
+    for policy in ("base", *tasks, "uniform"):
         report = evaluate(
             assets,
             bank,
@@ -136,6 +147,7 @@ def experiment(
             "profile": profile.to_dict(),
             "seed": seed,
             "router_architecture": router_architecture,
+            "tasks": list(tasks),
             "results": reports,
             "status": "complete",
         },

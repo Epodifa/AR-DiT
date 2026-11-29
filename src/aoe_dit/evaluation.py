@@ -12,10 +12,11 @@ from .checkpoints import sha256, write_json
 from .data import assert_disjoint, crop_hr, degrade, image_tensor, images_in, read_image
 from .inference import Restorer
 from .memory import memory_run
-from .mixing import TASKS
+from .tasks import PHOTO_TASKS, validate_tasks
 
 
-def make_eval_set(source, output, profile, variants=1, seed=10000):
+def make_eval_set(source, output, profile, variants=1, seed=10000, tasks=PHOTO_TASKS):
+    tasks = validate_tasks(tasks)
     if variants < 1:
         raise ValueError("variants must be positive")
     output = Path(output)
@@ -29,12 +30,12 @@ def make_eval_set(source, output, profile, variants=1, seed=10000):
         sources[str(path.resolve())] = sha256(path)
         original = read_image(path)
         for variant in range(variants):
-            item_seed = seed + (index * variants + variant) * 7
+            item_seed = seed + (index * variants + variant) * max(7, len(tasks) + 2)
             hr = crop_hr(original, profile.hr_size, item_seed)
             reference = f"hr/{index:06d}-{variant:03d}.png"
             hr.save(output / reference)
-            for task_index, task in enumerate((*TASKS, "mixed")):
-                lr, info = degrade(hr, task, profile.scale, item_seed + task_index + 1)
+            for task_index, task in enumerate((*tasks, "mixed")):
+                lr, info = degrade(hr, task, profile.scale, item_seed + task_index + 1, tasks=tasks)
                 input_name = f"lr/{index:06d}-{variant:03d}-{task}.png"
                 lr.save(output / input_name)
                 records.append(
@@ -42,6 +43,7 @@ def make_eval_set(source, output, profile, variants=1, seed=10000):
                 )
     manifest = {
         "format": "aoe-eval-v1",
+        "tasks": list(tasks),
         "scale": profile.scale,
         "hr_size": profile.hr_size,
         "sources": sources,
@@ -82,7 +84,7 @@ def metrics(prediction, reference):
 
 def aggregate(records):
     result = {}
-    for task in ("all", *TASKS, "mixed"):
+    for task in ("all", *dict.fromkeys(record["task"] for record in records)):
         rows = [r for r in records if task == "all" or r["task"] == task]
         if rows:
             names = ["psnr_rgb", "ssim_rgb", "seconds"] + (["lpips"] if "lpips" in rows[0] else [])
@@ -141,10 +143,11 @@ def evaluate(
                         lpips_model(tensors.unsqueeze(0) * 2 - 1, reference.unsqueeze(0) * 2 - 1)
                     )
             results.append(result)
-            write_json(output / f"{index:06d}.routing.json", trace)
+            write_json(output / f"{index:06d}.routing.json", {"tasks": list(restorer.tasks), "tiles": trace})
             print(json.dumps(result), flush=True)
     report = {
         "policy": policy,
+        "tasks": list(restorer.tasks),
         "seed": seed,
         "profile": profile.to_dict(),
         "metrics": "RGB [0,1], no border crop; SSIM Gaussian 11x11 sigma1.5 valid window",
