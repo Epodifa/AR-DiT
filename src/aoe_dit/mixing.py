@@ -10,8 +10,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .tasks import LEGACY_TASKS, validate_tasks
+
 _coefficients = ContextVar("aoe_coefficients", default=None)
-TASKS = ("noise", "blur", "jpeg")
+TASKS = LEGACY_TASKS  # Preserve the original low-level API default.
 TARGET_PATTERN = r"transformer_blocks\.\d+\.(attn2?\.(to_[qkv]|to_out\.0)|ff\.net\.(0\.proj|2))$"
 
 
@@ -91,6 +93,7 @@ class CheckpointBlock(nn.Module):
 
 class ExpertBank:
     def __init__(self, model, rank, tasks=TASKS, scale=1.0, pattern=TARGET_PATTERN):
+        tasks = validate_tasks(tasks)
         self.model, self.rank, self.tasks, self.scale = model, rank, tuple(tasks), float(scale)
         self.layers = {}
         model.requires_grad_(False)
