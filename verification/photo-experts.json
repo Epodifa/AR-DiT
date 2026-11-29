@@ -1,0 +1,148 @@
+{
+  "verified_at_utc": "2026-11-29T08:44:17.608002+00:00",
+  "implementation_commit": "b9c8523d61273fb879e1c2038e250338ede7dcfd",
+  "status": "passed_cpu_contracts",
+  "photo_tasks": [
+    "noise",
+    "blur",
+    "jpeg",
+    "motion",
+    "defocus",
+    "lowlight",
+    "haze"
+  ],
+  "router_counts": {
+    "residual": {
+      "constant": 7,
+      "time": 72199,
+      "input": 1323655,
+      "both": 1328007
+    },
+    "small": {
+      "constant": 7,
+      "time": 1607,
+      "input": 61799,
+      "both": 62887
+    }
+  },
+  "pytest": {
+    "passed": 117,
+    "failed": 0,
+    "skipped": 0,
+    "seconds": 45.862
+  },
+  "profile_workflows": {
+    "32gb": {
+      "rank": 8,
+      "microbatch": 1,
+      "accumulation": 8,
+      "reused_legacy_experts": 3,
+      "new_experts_trained": 4
+    },
+    "80gb": {
+      "rank": 32,
+      "microbatch": 2,
+      "accumulation": 4,
+      "reused_legacy_experts": 0,
+      "new_experts_trained": 7
+    }
+  },
+  "workflow_scope": "Small real DiT/VAE architectures at HR64, full residual router, 13 policies and 8 evaluation pairs per profile; synthetic test fixtures, not a quality benchmark",
+  "installed_wheel_smoke": {
+    "residual_photo7": {
+      "status": "passed",
+      "tasks": [
+        "noise",
+        "blur",
+        "jpeg",
+        "motion",
+        "defocus",
+        "lowlight",
+        "haze"
+      ],
+      "router": {
+        "experts": 7,
+        "mode": "both",
+        "width": 256,
+        "architecture": "residual"
+      },
+      "router_parameters": 1328007,
+      "expert_bank_frozen": true
+    },
+    "small_photo7": {
+      "status": "passed",
+      "tasks": [
+        "noise",
+        "blur",
+        "jpeg",
+        "motion",
+        "defocus",
+        "lowlight",
+        "haze"
+      ],
+      "router": {
+        "experts": 7,
+        "mode": "both",
+        "width": 64,
+        "architecture": "small"
+      },
+      "router_parameters": 62887,
+      "expert_bank_frozen": true
+    },
+    "custom_subset": {
+      "status": "passed",
+      "tasks": [
+        "haze",
+        "motion",
+        "noise"
+      ],
+      "router": {
+        "experts": 3,
+        "mode": "both",
+        "width": 256,
+        "architecture": "residual"
+      },
+      "router_parameters": 1326979,
+      "expert_bank_frozen": true
+    }
+  },
+  "legacy_checkpoint_compatibility": {
+    "status": "passed",
+    "tasks": [
+      "noise",
+      "blur",
+      "jpeg"
+    ],
+    "router": {
+      "experts": 3,
+      "mode": "both",
+      "width": 256,
+      "architecture": "residual"
+    },
+    "format": "aoe-dit-router-v2",
+    "historical_routing_exactly_unchanged": true
+  },
+  "ruff_check": "passed",
+  "ruff_format": "passed",
+  "shell_launchers_syntax": "passed",
+  "wheel_and_sdist": "built and inspected; runtime modules and upstream license included",
+  "github_linux_ci": {
+    "status": "success",
+    "commit": "b9c8523d61273fb879e1c2038e250338ede7dcfd",
+    "url": "https://github.com/Epodifa/AoE-DiT/actions/runs/46243740488"
+  },
+  "full_pretrained_cpu_check": "pretrained-photo7.json",
+  "expert_fp32_storage_bytes_only": {
+    "32gb": 184418304,
+    "80gb": 737673216
+  },
+  "cuda_measured": false,
+  "vram_32gb_measured": false,
+  "vram_80gb_measured": false,
+  "real_restoration_quality_measured": false,
+  "limitations": [
+    "New task adapters require task-specific training; no pretrained restoration bank is shipped.",
+    "Synthetic degradation proxies do not establish real-photo quality.",
+    "CPU checks and weight-storage arithmetic do not measure peak CUDA memory."
+  ]
+}

@@ -1,5 +1,5 @@
 {
-  "verified_at_utc": "2026-11-28T18:03:36.143264+00:00",
+  "verified_at_utc": "2026-11-29T08:44:17.608002+00:00",
   "platform": "Darwin",
   "architecture": "arm64",
   "python": "3.12.16",
@@ -10,7 +10,7 @@
   "base_components_downloaded": false,
   "base_download_blocker": "Hugging Face gated SD3.5 access/authentication required (HTTP 401)",
   "real_restoration_quality_measured": false,
-  "cpu_contract_tests_passed": 73,
+  "cpu_contract_tests_passed": 117,
   "wheel_smoke_passed": true,
   "profiles": {
     "32gb": {
@@ -44,7 +44,17 @@
   "bf16_cpu_backward_verified": true,
   "full_pretrained_bf16_cpu_contract_verified": true,
   "default_router_architecture": "residual",
-  "default_router_parameters": 1326979,
+  "default_router_parameters": 1328007,
   "full_pretrained_residual_router_cpu_verified": true,
-  "router_verification_record": "router-1m3.json"
+  "router_verification_record": "photo-experts.json",
+  "photo_tasks": [
+    "noise",
+    "blur",
+    "jpeg",
+    "motion",
+    "defocus",
+    "lowlight",
+    "haze"
+  ],
+  "full_pretrained_photo7_cpu_verified": true
 }
